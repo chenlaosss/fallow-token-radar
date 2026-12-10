@@ -3,10 +3,12 @@
 // Implied value for a protocol that records no token, the same product main.ts stores:
 //   size curve: exp(intercept + slope * ln(TVL)), a Theil-Sen fit of ln(mcap/TVL) on ln(TVL)
 //     from listed peers, CEX left out, multiples outside 0.02x..25x dropped
-//   category premium: 1 + (clamped median peer residual - 1) * min(peer count, 8) / 8, then clamped
+//   category premium: category residual blended into the family residual, or into the global
+//     size curve when the family is not a broader set. One priced peer has pull 0.
 //   seasoning: from days since listed_at (0.92 when the date is missing)
 //   momentum: from the 7-day TVL change versus the category median; a shock week is damped
-//   chain: shrunk residual of the chain-count bucket after the size curve
+//   chain: geometric mean of per-chain factors. Each chain's factor is its priced-peer
+//     residual, a multi-chain peer weighted 1/n, shrunk by support and clamped to 0.68..1.42
 // Names are not inputs. Protocols whose token already trades are the comp set, not rows.
 (function () {
   'use strict';
@@ -240,8 +242,8 @@
         el('div', null,
           el('h1', { text: 'What a token would be worth, from peers that already trade.' }),
           el('p', { text: 'Protocols that still record no token, ranked by an implied value built from this snapshot. It is this desk’s claim, not a market price, and it does not say a token will be issued. ' + c.token_unpriced + ' names record a ticker or CoinGecko id and no market cap; they are in neither set. ' + c.structured_out + ' pre-token names are bridges, staking wrappers, versioned pools, or exchange products and stay off the board.' }),
-          el('p', { class: 'formula', text: 'Implied value = TVL × size curve × category premium × seasoning × momentum × chain residual.' }),
-          el('p', { class: 'fitline', text: 'Fit on ' + fit.peers + ' listed peers (slope ' + fit.slope.toFixed(3) + ' on log TVL). ' + fit.cex_excluded + ' CEX rows left out, ' + fit.ratio_dropped + ' multiples outside 0.02x–25x dropped. A category with fewer than 8 peers shrinks its premium toward 1x. Median multiple in the fit: ' + fx(fit.global_median_multiple) + '.' }),
+          el('p', { class: 'formula', text: 'Implied value = TVL × size curve × category premium × seasoning × momentum × chain factor.' }),
+          el('p', { class: 'fitline', text: 'Fit on ' + fit.peers + ' listed peers (slope ' + fit.slope.toFixed(3) + ' on log TVL). ' + fit.cex_excluded + ' CEX rows left out, ' + fit.ratio_dropped + ' multiples outside 0.02x–25x dropped. A thin category uses its family, and one priced peer has pull 0, so it cannot set the premium. The chain factor is the geometric mean of per-chain residuals, shrunk by priced-peer support. Median multiple in the fit: ' + fx(fit.global_median_multiple) + '.' }),
           nodes.check
         ),
         el('div', { class: 'stats' },
@@ -322,7 +324,7 @@
           el('button', { type: 'button', class: 'name', text: r.name, onclick: function (e) { e.stopPropagation(); openRow(r.slug); } }),
           el('div', { class: 'sub' },
             el('span', { class: 'badge ' + (r.book === 'watchlist' ? 'watch' : r.book === 'above-floor' ? 'above' : ''), text: bookLabel(r.book) }),
-            el('span', { text: r.chain_count + ' chains · ' + (r.farm_chain || '') })
+            el('span', { text: (r.peer_source || 'global') + ' · ' + r.peer_n + ' peers · ' + r.chain_count + ' chains · ' + (r.farm_chain || '') })
           )
         ),
         el('td', { text: r.category || '—' }),
@@ -368,14 +370,16 @@
         el('p', { class: 'kicker', text: 'Rank ' + row.rank + ' · ' + bookLabel(row.book) + ' · ' + (row.category || 'No category') }),
         el('h2', { text: row.name }),
         el('p', { class: 'value', text: money(row.implied_value_usd) }),
-        el('p', { class: 'sub', text: 'TVL ' + money(row.tvl_usd) + ' · 7d ' + pct(row.change_7d) + ' · listed ' + ageText(row.age_days) + ' · ' + row.chain_count + ' chains · farm on ' + row.farm_chain }),
+        el('p', { class: 'sub', text: 'TVL ' + money(row.tvl_usd) + ' · 7d ' + pct(row.change_7d) + ' · listed ' + ageText(row.age_days) + ' · ' + row.chain_count + ' chains · farm on ' + row.farm_chain + (row.farm_second_chain ? ' · second footprint on ' + row.farm_second_chain : ' · no second chain') }),
         el('div', { class: 'factors' },
           factor(fx(row.parts.size_multiple), 'Size curve'),
           factor(fx(row.parts.category_premium), 'Category premium'),
           factor(fx(row.parts.seasoning), 'Seasoning'),
           factor(fx(row.parts.momentum), 'Momentum'),
-          factor(fx(row.parts.chain), 'Chain residual')
+          factor(fx(row.parts.chain), 'Chain factor')
         ),
+        el('p', { class: 'evline', text: peerLine(row) }),
+        chainList(row),
         el('p', { class: 'rationale', text: row.rationale }),
         el('div', { class: 'signals' }, row.signals.map(function (s) {
           return el('span', null, el('b', { text: s.label + ' ' + s.points }), ' ' + s.note);
@@ -401,6 +405,20 @@
 
   function factor(value, label) {
     return el('div', { class: 'factor' }, el('b', { text: value }), el('span', { text: label }));
+  }
+
+  function peerLine(row) {
+    var src = row.peer_source || 'global';
+    var where = src === 'family' ? 'the ' + row.peer_family + ' family' : src === 'category' ? (row.category || 'the category') : 'the global size curve';
+    return 'Peer source: ' + src + ', ' + row.peer_n + ' peers used from ' + where + '. The category itself has ' + row.category_peer_n + ' priced peer' + (row.category_peer_n === 1 ? '' : 's') + ', pull ' + row.category_pull + ' on that residual.';
+  }
+
+  function chainList(row) {
+    var ev = row.chain_evidence || [];
+    if (!ev.length) return el('p', { class: 'evline', text: 'No chain evidence. The chain factor stays 1x.' });
+    return el('ul', { class: 'chain-ev' }, ev.map(function (e) {
+      return el('li', { text: e.chain + ' · factor ' + fx(e.factor) + ' · support ' + e.support.toFixed(1) + ' from ' + e.peers + ' peers · residual ' + fx(e.residual) });
+    }));
   }
 
   function renderComps(host) {
