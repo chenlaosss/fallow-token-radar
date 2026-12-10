@@ -3,11 +3,21 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Fallow — unissued protocol book</title>
+<title>Fallow — token launch radar</title>
 <link rel="stylesheet" href="app.css">
 </head>
 <body>
-<a class="skip" href="#results">Skip to the book</a>
+<a class="skip" href="#app">Skip to the board</a>
+<header class="top">
+  <div class="brand-row">
+    <div>
+      <p class="eyebrow">Field book · protocols that record no token</p>
+      <h1>Fallow</h1>
+    </div>
+    <p class="asof" id="asof"></p>
+  </div>
+  <p class="method">Fallow prices a protocol that records no token from listed peers in this snapshot. A Theil-Sen fit of ln(market cap / TVL) on ln(TVL) sets the base multiple at its own TVL. The peer premium shrinks a thin category toward a family of related categories, then the global pool: weight n/(n+12), and a single priced peer is capped near ±8% so it cannot crown the board. Each chain effect is support/(support+10), clamped well past ±6%, and the chain factor is the geometric mean of the protocol's own chains. Seasoning and the seven-day move finish the price. Listed tokens are the comps, and they are not ranked.</p>
+</header>
 <div id="app"></div>
 <script src="../data.js"></script>
 <script src="app.js"></script>
