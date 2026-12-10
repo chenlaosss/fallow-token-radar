@@ -6,10 +6,10 @@
 //
 // Implied value is TVL times five snapshot-derived factors, in this order:
 //   size curve (Theil-Sen of listed peers' mcap/TVL on log TVL, CEX excluded),
-//   category premium (shrunk median residual of those peers),
+//   category premium (category residual blended into the family, or the global curve when the family is thin),
 //   seasoning (days since listed_at),
 //   momentum (7-day TVL change versus the category median, shocks damped),
-//   chain residual (chain-count bucket after the size curve).
+//   chain factor (geometric mean of per-chain residuals, shrunk by priced-peer support).
 // Listed protocols price the curve and are not ranked. Every row carries a rationale, a confidence
 // score, and a farm plan with amounts, gas, and a hold. The page recomputes the same product from
 // the stored factors; this file checks that product again after a JSON round trip.
@@ -21,7 +21,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { boardIssue, buildRadar, dataScript, impliedFromParts, parseSnapshot } from './lib/model.ts';
+import { auditBoard, boardIssue, buildRadar, dataScript, impliedFromParts, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, PLAIN_NAME, type DossierCaps } from './vendor/makefun-board.ts';
 
@@ -66,6 +66,12 @@ for (const row of board) {
     process.stderr.write(`fallow: ${row.slug} implied ${row.implied_value_usd} does not match its factors (${back})\n`);
     process.exit(1);
   }
+}
+try {
+  auditBoard(board);
+} catch (err) {
+  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+  process.exit(1);
 }
 
 mkdirSync(out, { recursive: true });
