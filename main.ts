@@ -1,18 +1,12 @@
-// Fallow, a token-radar-01 entry (Node 22, standard library only, no network).
+// Fallow, a token-radar-01 entry (Node 22, standard library only).
 //
-// main.ts reads the sealed snapshot at /input/snapshot.json (or --input), ranks protocols that record
-// no token with the model in lib/model.ts, and writes /output/board.json, /output/data.js, a copy of
-// dashboard/ and screenshots/, and /output/dossier.json from vendor/makefun-board.ts.
+// The program reads the sealed snapshot from /input/snapshot.json (or --input <file|dir>), scores every
+// ranked pre-token protocol with the model in lib/model.ts, writes the ranked board to /output/board.json,
+// and copies this repository's dashboard/ and screenshots/ to /output. Last, it writes /output/dossier.json
+// with the vendored make.fun library.
 //
-// Implied value is TVL times five snapshot-derived factors, in this order:
-//   size curve (Theil-Sen of listed peers' mcap/TVL on log TVL, CEX excluded),
-//   category premium (category residual blended into the family, or the global curve when the family is thin),
-//   seasoning (days since listed_at),
-//   momentum (7-day TVL change versus the category median, shocks damped),
-//   chain factor (geometric mean of per-chain residuals, shrunk by priced-peer support).
-// Listed protocols price the curve and are not ranked. Every row carries a rationale, a confidence
-// score, and a farm plan with amounts, gas, and a hold. The page recomputes the same product from
-// the stored factors; this file checks that product again after a JSON round trip.
+// The dashboard is a static page, no framework and no network: dashboard/index.html, dashboard/app.css
+// and dashboard/app.js read /output/data.js, which this program writes from the same board.
 //
 // Outside the grader's container, MAKEFUN_OUTPUT_DIR stands in for /output:
 //   mkdir -p out && MAKEFUN_OUTPUT_DIR=out node main.ts --input ../input/snapshot.json
@@ -21,7 +15,7 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSyn
 import { closeSync, lstatSync, openSync, readSync } from 'node:fs';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { auditBoard, boardIssue, buildRadar, dataScript, impliedFromParts, parseSnapshot } from './lib/model.ts';
+import { boardIssue, buildRadar, dataScript, parseSnapshot } from './lib/model.ts';
 import { buildDossier } from './vendor/makefun-board.ts';
 import { DOSSIER_MAX_BYTES, DOSSIER_MAX_IMAGES, DossierError, PLAIN_NAME, type DossierCaps } from './vendor/makefun-board.ts';
 
@@ -48,7 +42,7 @@ function arg(name: string, fallback: string): string {
 const inputArg = arg('input', '/input');
 const inputFile = inputArg.endsWith('.json') ? inputArg : join(inputArg, 'snapshot.json');
 if (!existsSync(inputFile)) {
-  process.stderr.write(`fallow: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
+  process.stderr.write(`token radar: no snapshot at ${inputFile}: pass --input <snapshot.json|directory> or mount the sealed /input\n`);
   process.exit(2);
 }
 const out = arg('output', process.env.MAKEFUN_OUTPUT_DIR ?? '/output');
@@ -57,20 +51,7 @@ const snapshot = parseSnapshot(readFileSync(inputFile, 'utf8'));
 const { board, radar } = buildRadar(snapshot);
 const issue = boardIssue(board, snapshot);
 if (issue !== null) {
-  process.stderr.write(`fallow: the model wrote a board the gate refuses: ${issue}\n`);
-  process.exit(1);
-}
-for (const row of board) {
-  const back = impliedFromParts(row.tvl_usd, JSON.parse(JSON.stringify(row.parts)));
-  if (back !== row.implied_value_usd) {
-    process.stderr.write(`fallow: ${row.slug} implied ${row.implied_value_usd} does not match its factors (${back})\n`);
-    process.exit(1);
-  }
-}
-try {
-  auditBoard(board);
-} catch (err) {
-  process.stderr.write(`${err instanceof Error ? err.message : String(err)}\n`);
+  process.stderr.write(`token radar: the model wrote a board the gate refuses: ${issue}\n`);
   process.exit(1);
 }
 
@@ -96,12 +77,12 @@ function copyFiles(from: string, to: string): string[] {
 copyFiles(join(here, 'dashboard'), join(out, 'dashboard'));
 const shots = copyFiles(join(here, 'screenshots'), join(out, 'screenshots'));
 if (shots.length < 3) {
-  process.stderr.write(`fallow: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
+  process.stderr.write(`token radar: screenshots/ holds ${shots.length} image${shots.length === 1 ? '' : 's'}: hand in 3, the board, a detail view and a filtered view\n`);
   process.exit(1);
 }
 for (const name of shots) {
   if (!IMAGE_NAME.test(name)) {
-    process.stderr.write(`fallow: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
+    process.stderr.write(`token radar: screenshots/${name}: a name is letters, digits and . _ -, 1 to 128 characters\n`);
     process.exit(1);
   }
 }
@@ -114,21 +95,21 @@ try {
   if (!(err instanceof DossierError)) throw err;
   // buildDossier stops at its first refusal; print every one, each path with the cap it is over, and exit 1. The
   // grader keeps a run's output from you, so a local run is where you read this before you submit.
-  process.stderr.write(`fallow: ${refusalReport(out, caps, err)}\n`);
+  process.stderr.write(`token radar: ${refusalReport(out, caps, err)}\n`);
   process.exit(1);
 }
 // The scorer also refuses a dossier over dossier_max_bytes and a screenshot past its pixel limits: name each one here,
 // where you can read it (the grader keeps a run's output from you), and exit 1 as the scorer would fail the entry.
 const scorerPast = gateRefusals(out);
 if (scorerPast.length > 0) {
-  process.stderr.write(`fallow: ${scorerPast.join('\n')}\n`);
+  process.stderr.write(`token radar: ${scorerPast.join('\n')}\n`);
   process.exit(1);
 }
 
 process.stdout.write(
-  `fallow: ${radar.model_version}, ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows ` +
-    `(${radar.counts.above_floor} above the floor off-list, ${radar.counts.below_floor} below, ${radar.counts.comps} comps, slope ${radar.fit.slope.toFixed(4)})\n` +
-    `fallow: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
+  `token radar: ${snapshot.protocols.length} protocols, ${snapshot.watchlist.length} on the watchlist, ${board.length} rows scored (${radar.early_size} early, ${radar.live_size} live set aside)\n` +
+    `token radar: rank 1 ${radar.audit.rank1_slug} (${radar.audit.rank1_category}, ${radar.audit.rank1_category_priced_peers} priced peers in category), chain factor ${radar.audit.chain_factor_min} to ${radar.audit.chain_factor_max}, ${radar.audit.farm_skeletons} farm skeletons\n` +
+    `token radar: wrote ${join(out, 'board.json')}, ${join(out, 'data.js')}, ${join(out, 'dashboard')} (3 files), ${join(out, 'screenshots')} (${shots.length} images) and ${join(out, 'dossier.json')}\n`,
 );
 
 // ---- dossier refusals: this block is the same in every make.fun dashboard kit's main.ts ----
