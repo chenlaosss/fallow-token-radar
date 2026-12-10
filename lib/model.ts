@@ -7,9 +7,12 @@
 //   size       = exp(intercept + slope * ln(TVL))
 //                Theil-Sen fit of ln(mcap/TVL) on ln(TVL), CEX excluded,
 //                multiples outside 0.02x..25x dropped, then clamped to 0.025x..2x
-//   premium    = clamp(1 + (median clamped peer residual - 1) * min(n, 8) / 8, 0.55, 2.2)
+//   premium    = clamp(pull * categoryResidual + (1 - pull) * broaderResidual, 0.55, 2.2)
 //                residual = peer multiple / size(peer TVL), each residual clamped to 0.4..2.5
-//                n = 0 leaves the premium at 1x
+//                pull is 0 at 0 or 1 category peer, 0.05 at 2, 0.14 at 3, 0.30 at 4,
+//                and n/(n+2) once the category has 5 or more (capped at 0.90)
+//                broaderResidual is the family median when the family is a real superset
+//                of at least 4 priced peers, otherwise the global median (the size curve)
 //   seasoning  = 0.92 when listed_at is missing, else 0.88 + 0.14 * min(age_days, 1460) / 1460
 //   momentum   = 0.97 when the 7-day change is missing
 //                0.92 when the change is above +250% or below -80% (a one-week shock)
@@ -17,13 +20,17 @@
 //                abs = 1 + 0.35 * clamp(change, -40, 60) / 100
 //                relative = 1 + 0.20 * clamp(change - categoryMedian, -25, 35) / 100
 //                category median needs 3 prints; otherwise the snapshot median is used
-//   chain      = shrunk residual of the chain-count bucket (1, 2, 3-5, 6+) after the size curve
-//                shrink is 0.15 at 12+ comps, 0.08 at 8-11, and 0 below that; result clamped to 0.94..1.06
+//   chain      = geometric mean of the protocol's per-chain factors
+//                each chain: weighted median residual of priced peers deployed on it,
+//                a multi-chain peer weighted 1/n on each of its chains,
+//                shrink = support/(support+4), and support under 3 is multiplied by (support/3)^2
+//                factor clamped to 0.68..1.42; chains count equally (no per-chain TVL in the snapshot)
 //   implied    = max(1, round(TVL * size * premium * seasoning * momentum * chain))
 //
-// Category quality is min(n, 8) / 8, the weight on the peer residual. Confidence is a separate
-// 0-100 score from peer count, residual dispersion, listing age, whether the week is reported,
-// whether that week is a shock, and chain count.
+// peer_source is category when that category has at least 5 priced peers, family when the
+// broader set is the family, and global when the size curve stands alone. peer_n is the count
+// at that source. Confidence is a separate 0-100 score. A category with one priced peer cannot
+// score as high confidence, and its pull is too small to outrank a well-covered protocol by itself.
 
 /** The snapshot's protocol entry: exactly the ten fields the sealed input carries. */
 export interface SnapshotProtocol {
@@ -67,6 +74,18 @@ export interface Signal {
 /** Which book a row sits in. The watchlist is the floor, not the whole board. */
 export type Book = 'watchlist' | 'above-floor' | 'below-floor';
 
+/** Where the premium's peers came from. */
+export type PeerSource = 'category' | 'family' | 'global';
+
+/** One chain's shrunk residual, as it entered the protocol's geometric mean. */
+export interface ChainEvidence {
+  chain: string;
+  support: number;
+  peers: number;
+  residual: number;
+  factor: number;
+}
+
 /** One ranked row. Extra keys are allowed on board.json; the page reads these. */
 export interface BoardRow {
   rank: number;
@@ -83,14 +102,25 @@ export interface BoardRow {
   implied_value_usd: number;
   confidence: number;
   confidence_label: 'high' | 'medium' | 'low';
+  /** Weight on the category residual. 0 when the category has one priced peer or none. */
   category_quality: number;
   parts: Parts;
+  peer_source: PeerSource;
+  /** Priced peers at peer_source: the count that actually set the premium. */
   peer_n: number;
+  peer_family: string;
+  category_peer_n: number;
+  family_peer_n: number;
+  category_pull: number;
+  category_residual: number;
+  broader_residual: number;
+  /** Blended residual before the premium clamp. */
   peer_residual: number;
   trend_median: number | null;
   trend_scope: 'category' | 'snapshot' | 'none';
-  chain_bucket: string;
+  chain_evidence: ChainEvidence[];
   farm_chain: string;
+  farm_second_chain: string | null;
   farm_capital_usd: number;
   farm_hold_days: number;
   farm_gas_usd: number;
@@ -109,14 +139,6 @@ export interface CompRow {
   multiple: number;
   change_7d: number | null;
   chain_count: number;
-}
-
-/** Chain-count bucket after the size curve. */
-export interface ChainBucket {
-  bucket: string;
-  n: number;
-  residual: number;
-  factor: number;
 }
 
 /** Fit published beside the board so the page can show the same numbers the ranks use. */
@@ -155,7 +177,7 @@ export interface RadarData {
   floor_usd: number;
   counts: Counts;
   fit: Fit;
-  chain_buckets: ChainBucket[];
+  chain_factors: ChainEvidence[];
   rows: BoardRow[];
   comps: CompRow[];
 }
@@ -169,7 +191,7 @@ export class SnapshotError extends Error {
 }
 
 /** The label the page shows. Bump it when the factors change. */
-export const MODEL_VERSION = 'fallow-1';
+export const MODEL_VERSION = 'fallow-2';
 
 const DAY_MS = 86_400_000;
 const MULTIPLE_LOW = 0.02;
@@ -180,6 +202,59 @@ const RESIDUAL_MIN = 0.4;
 const RESIDUAL_MAX = 2.5;
 const PREMIUM_MIN = 0.55;
 const PREMIUM_MAX = 2.2;
+const CHAIN_SHRINK_K = 4;
+const CHAIN_THIN = 3;
+const CHAIN_MIN = 0.68;
+const CHAIN_MAX = 1.42;
+
+/**
+ * Related categories share a peer family. A category with one priced name (Risk Curators
+ * is the case this exists for) borrows the family's residual instead of that name's.
+ * A category with no entry here is its own family, which is not broader than itself,
+ * so the premium falls through to the global size curve.
+ */
+const FAMILY: Record<string, string> = {
+  Lending: 'credit',
+  'Uncollateralized Lending': 'credit',
+  CDP: 'credit',
+  'CDP Manager': 'credit',
+  'Collateral Management': 'credit',
+  'Collateral Markets': 'credit',
+  'Risk Curators': 'credit',
+  'Onchain Capital Allocator': 'credit',
+  RWA: 'credit',
+  Dexs: 'spot',
+  Derivatives: 'derivatives',
+  Options: 'derivatives',
+  'Interest Rate Derivatives': 'derivatives',
+  'Options Vault': 'derivatives',
+  'Prediction Market': 'derivatives',
+  'NFT Marketplace': 'collectibles',
+  'OTC Marketplace': 'collectibles',
+  Launchpad: 'collectibles',
+  'Basis Trading': 'yield',
+  Yield: 'yield',
+  'Yield Aggregator': 'yield',
+  Farm: 'yield',
+  'Leveraged Farming': 'yield',
+  'Liquidity Manager': 'yield',
+  Indexes: 'yield',
+  'Staking Pool': 'staking',
+  'Liquid Staking': 'staking',
+  Restaking: 'staking',
+  'Liquid Restaking': 'staking',
+  'Anchor BTC': 'staking',
+  'Decentralized BTC': 'staking',
+  'Restaked BTC': 'staking',
+  Bridge: 'bridge',
+  'Canonical Bridge': 'bridge',
+  'Cross Chain Bridge': 'bridge',
+  Payments: 'rails',
+  'Crypto Card Issuer': 'rails',
+  Chain: 'rails',
+  'Stablecoin Wrapper': 'stable',
+  'Dual-Token Stablecoin': 'stable',
+};
 
 const VERSIONED = /\s(V\d+(\.\d+)?|v\d+(\.\d+)?|\d+\.\d+)$/;
 const WRAP_WORD = /\b(wrapped|staked|staking)\b/i;
@@ -369,13 +444,6 @@ function momentumOf(change: number | null, catMedian: number | null): number {
   return clamp(m, 0.82, 1.24);
 }
 
-function bucketOf(chainCount: number): string {
-  if (chainCount <= 1) return '1';
-  if (chainCount === 2) return '2';
-  if (chainCount <= 5) return '3-5';
-  return '6+';
-}
-
 interface Curve {
   slope: number;
   intercept: number;
@@ -404,6 +472,134 @@ function fitCurve(comps: SnapshotProtocol[]): Curve {
     intercept,
     at: (tvl: number) => Math.exp(intercept + slope * Math.log(tvl)),
   };
+}
+
+function familyOf(category: string | null): string {
+  if (category === null) return 'uncategorized';
+  return FAMILY[category] ?? `solo:${category}`;
+}
+
+/**
+ * Weight on the category residual. One priced peer has pull 0: it is counted,
+ * then ignored, so it cannot move the premium. Two peers keep a small pull.
+ */
+function categoryPull(n: number): number {
+  if (n <= 1) return 0;
+  if (n === 2) return 0.05;
+  if (n === 3) return 0.14;
+  if (n === 4) return 0.3;
+  return Math.min(0.9, n / (n + 2));
+}
+
+interface PeerBlend {
+  source: PeerSource;
+  peerN: number;
+  family: string;
+  categoryN: number;
+  familyN: number;
+  pull: number;
+  categoryResidual: number;
+  broaderResidual: number;
+  blended: number;
+  premium: number;
+  /** Residuals of the set that actually set the premium, for the dispersion signal. */
+  band: number[];
+}
+
+function peerBlend(family: string, categoryN: number, categoryResidual: number, categoryBand: number[], familyN: number, familyResidual: number, familyBand: number[], globalN: number, globalResidual: number): PeerBlend {
+  const familyIsBroader = familyN >= 4 && familyN > categoryN;
+  const broaderResidual = familyIsBroader ? familyResidual : globalResidual;
+  const source: PeerSource = categoryN >= 5 ? 'category' : familyIsBroader ? 'family' : 'global';
+  const pull = categoryPull(categoryN);
+  const blended = categoryN === 0 ? broaderResidual : pull * categoryResidual + (1 - pull) * broaderResidual;
+  const band = source === 'category' ? categoryBand : source === 'family' ? familyBand : [];
+  const peerN = source === 'category' ? categoryN : source === 'family' ? familyN : globalN;
+  return {
+    source,
+    peerN,
+    family,
+    categoryN,
+    familyN,
+    pull,
+    categoryResidual: categoryN === 0 ? 1 : categoryResidual,
+    broaderResidual,
+    blended,
+    premium: clamp(blended, PREMIUM_MIN, PREMIUM_MAX),
+    band,
+  };
+}
+
+interface ChainObs {
+  residual: number;
+  weight: number;
+  slug: string;
+}
+
+/** Weighted median. Ties break on the protocol slug so the result does not depend on input order. */
+function weightedMedian(obs: ChainObs[]): number {
+  const sorted = [...obs].sort((a, b) => a.residual - b.residual || byCodeUnit(a.slug, b.slug));
+  const total = sorted.reduce((sum, o) => sum + o.weight, 0);
+  let acc = 0;
+  for (const o of sorted) {
+    acc += o.weight;
+    if (acc >= total / 2) return o.residual;
+  }
+  return sorted[sorted.length - 1]!.residual;
+}
+
+function shrunkChainFactor(support: number, residual: number): number {
+  if (!(support > 0)) return 1;
+  let shrink = support / (support + CHAIN_SHRINK_K);
+  if (support < CHAIN_THIN) {
+    const t = support / CHAIN_THIN;
+    shrink *= t * t;
+  }
+  return clamp(1 + shrink * (residual - 1), CHAIN_MIN, CHAIN_MAX);
+}
+
+interface ChainBuilt {
+  byName: Map<string, ChainEvidence>;
+  table: ChainEvidence[];
+}
+
+function buildChainTable(comps: SnapshotProtocol[], curve: Curve): ChainBuilt {
+  const grouped = new Map<string, ChainObs[]>();
+  for (const p of comps) {
+    const unique = [...new Set(p.chains)].sort(byCodeUnit);
+    if (unique.length === 0) continue;
+    const residual = clamp((p.mcap_usd! / p.tvl_usd) / curve.at(p.tvl_usd), RESIDUAL_MIN, RESIDUAL_MAX);
+    const weight = 1 / unique.length;
+    for (const chain of unique) {
+      const list = grouped.get(chain);
+      const obs = { residual, weight, slug: p.slug };
+      if (list) list.push(obs);
+      else grouped.set(chain, [obs]);
+    }
+  }
+  const byName = new Map<string, ChainEvidence>();
+  for (const [chain, obs] of grouped) {
+    const support = obs.reduce((sum, o) => sum + o.weight, 0);
+    const residual = weightedMedian(obs);
+    const factor = shrunkChainFactor(support, residual);
+    byName.set(chain, {
+      chain,
+      support: r6(support),
+      peers: obs.length,
+      residual: r6(residual),
+      factor: r6(factor),
+    });
+  }
+  const table = [...byName.values()].sort((a, b) => b.support - a.support || byCodeUnit(a.chain, b.chain));
+  return { byName, table };
+}
+
+/** Geometric mean of the protocol's own chains. Missing chains contribute 1. */
+function chainFactorFor(chains: string[], byName: Map<string, ChainEvidence>): { factor: number; evidence: ChainEvidence[] } {
+  const unique = [...new Set(chains)].sort(byCodeUnit);
+  const evidence = unique.map((chain) => byName.get(chain) ?? { chain, support: 0, peers: 0, residual: 1, factor: 1 });
+  if (evidence.length === 0) return { factor: 1, evidence };
+  const meanLog = evidence.reduce((sum, e) => sum + Math.log(e.factor), 0) / evidence.length;
+  return { factor: r6(Math.exp(meanLog)), evidence };
 }
 
 function fmtUsd(n: number): string {
@@ -437,93 +633,38 @@ function money(n: number): string {
   return `$${Math.max(0.01, Math.round(n * 100) / 100).toFixed(2)}`;
 }
 
-function kindOf(category: string | null): string {
-  switch (category) {
-    case 'Lending':
-    case 'Uncollateralized Lending':
-      return 'lend';
-    case 'CDP':
-    case 'CDP Manager':
-    case 'Collateral Management':
-    case 'Collateral Markets':
-      return 'cdp';
-    case 'Dexs':
-      return 'dex';
-    case 'Derivatives':
-    case 'Options':
-    case 'Interest Rate Derivatives':
-    case 'Options Vault':
-      return 'perp';
-    case 'Prediction Market':
-      return 'predict';
-    case 'Yield':
-    case 'Yield Aggregator':
-    case 'Farm':
-    case 'Leveraged Farming':
-    case 'Liquidity Manager':
-      return 'yield';
-    case 'Basis Trading':
-      return 'basis';
-    case 'Risk Curators':
-    case 'Onchain Capital Allocator':
-      return 'curate';
-    case 'RWA':
-      return 'rwa';
-    case 'Staking Pool':
-    case 'Restaking':
-      return 'stake';
-    case 'Insurance':
-      return 'insure';
-    case 'Payments':
-    case 'Crypto Card Issuer':
-      return 'pay';
-    case 'Chain':
-      return 'chain';
-    case 'Governance Incentives':
-      return 'gov';
-    case 'Stablecoin Wrapper':
-    case 'Dual-Token Stablecoin':
-      return 'stable';
-    case 'Cross Chain Bridge':
-    case 'Bridge':
-    case 'Canonical Bridge':
-      return 'bridge';
-    case 'Anchor BTC':
-    case 'Decentralized BTC':
-    case 'Restaked BTC':
-      return 'btc';
-    case 'CeDeFi':
-      return 'cedefi';
-    case 'OTC Marketplace':
-      return 'otc';
-    case 'NFT Marketplace':
-      return 'nft';
-    case 'Launchpad':
-      return 'launch';
-    case 'Indexes':
-      return 'index';
-    case 'Privacy':
-      return 'privacy';
-    default:
-      return 'default';
-  }
-}
+type ChangeBand = 'shock-up' | 'shock-down' | 'surge' | 'up' | 'flat' | 'down' | 'sharp-down' | 'unknown';
+type AgeBand = 'unknown' | 'new' | 'young' | 'seasoned' | 'veteran';
+type TvlBand = 'mega' | 'large' | 'mid' | 'modest' | 'small';
+type Tier = 'high' | 'medium' | 'low';
 
-interface FarmCtx {
+interface ChainPick {
   name: string;
-  chain: string;
   gas: number;
   onCard: boolean;
+}
+
+interface FarmProfile {
+  name: string;
+  category: string | null;
+  farm: ChainPick;
+  second: ChainPick | null;
+  sameWallet: boolean;
   capital: number;
+  pull: number;
   hold: number;
   weeks: number;
   tvl: number;
+  tvlBand: TvlBand;
   change: number | null;
-  chainCount: number;
+  changeBand: ChangeBand;
+  age: number | null;
+  ageBand: AgeBand;
+  tier: Tier;
+  confidence: number;
   wallet: string;
   asOf: string;
-  ethOnRecord: boolean;
-  kind: string;
+  chainCount: number;
 }
 
 function pickChain(chains: string[]): { name: string; gas: number; onCard: boolean } {
@@ -553,29 +694,74 @@ function walletFor(chain: string): string {
   return 'a fresh EVM address, which also works on other EVM chains';
 }
 
-function capitalFor(tvl: number, confidence: number, change: number | null, gas: number): number {
-  let base = tvl >= 1_000_000_000 ? 200 : tvl >= 250_000_000 ? 150 : tvl >= 50_000_000 ? 100 : tvl >= 10_000_000 ? 60 : 40;
-  if (confidence < 50) base = Math.round(base * 0.6);
-  else if (confidence < 70) base = Math.round(base * 0.8);
-  if (gas >= 5) base = Math.max(base, 80);
-  if (change !== null && (change > 250 || change < -80)) base = Math.min(base, 50);
-  return Math.max(20, Math.round(base / 10) * 10);
+function pickSecond(chains: string[], farm: string): ChainPick | null {
+  const rest = chains.filter((name) => name !== farm);
+  if (rest.length === 0) return null;
+  const priced: ChainPick[] = [];
+  for (const name of rest) {
+    const gas = GAS_USD[name];
+    if (gas !== undefined) priced.push({ name, gas, onCard: true });
+  }
+  priced.sort((a, b) => a.gas - b.gas || byCodeUnit(a.name, b.name));
+  if (priced.length > 0) return priced[0]!;
+  const names = [...rest].sort(byCodeUnit);
+  return { name: names[0]!, gas: 1, onCard: false };
 }
 
-function holdFor(age: number | null, change: number | null): number {
-  if (change !== null && (change > 250 || change < -80)) return 14;
-  if (age !== null && age < 120) return 42;
-  if (change !== null && change >= 12) return 21;
+function tvlBandOf(tvl: number): TvlBand {
+  if (tvl >= 1_000_000_000) return 'mega';
+  if (tvl >= 250_000_000) return 'large';
+  if (tvl >= 50_000_000) return 'mid';
+  if (tvl >= 10_000_000) return 'modest';
+  return 'small';
+}
+
+function changeBandOf(change: number | null): ChangeBand {
+  if (change === null || !Number.isFinite(change)) return 'unknown';
+  if (change > 250) return 'shock-up';
+  if (change < -80) return 'shock-down';
+  if (change >= 60) return 'surge';
+  if (change >= 15) return 'up';
+  if (change > -8) return 'flat';
+  if (change >= -30) return 'down';
+  return 'sharp-down';
+}
+
+function ageBandOf(age: number | null): AgeBand {
+  if (age === null) return 'unknown';
+  if (age < 90) return 'new';
+  if (age < 365) return 'young';
+  if (age < 1095) return 'seasoned';
+  return 'veteran';
+}
+
+export function tierOf(confidence: number): Tier {
+  if (confidence >= 70) return 'high';
+  if (confidence >= 48) return 'medium';
+  return 'low';
+}
+
+function capitalFor(band: TvlBand, tier: Tier, changeBand: ChangeBand, gas: number): number {
+  const base = { mega: 200, large: 150, mid: 100, modest: 60, small: 40 }[band];
+  let cap = tier === 'low' ? Math.round(base * 0.45) : tier === 'medium' ? Math.round(base * 0.75) : base;
+  if (gas >= 5) cap = Math.max(cap, tier === 'low' ? 40 : 80);
+  if (changeBand === 'shock-up' || changeBand === 'shock-down' || changeBand === 'sharp-down') cap = Math.min(cap, 40);
+  return Math.max(20, Math.round(cap / 10) * 10);
+}
+
+function holdFor(ageBand: AgeBand, changeBand: ChangeBand, tier: Tier): number {
+  if (changeBand === 'shock-up' || changeBand === 'shock-down') return 14;
+  if (changeBand === 'sharp-down') return tier === 'low' ? 14 : 21;
+  if (ageBand === 'new') return 42;
+  if (changeBand === 'surge' || changeBand === 'up') return tier === 'high' ? 28 : 21;
+  if (tier === 'low') return 21;
+  if (ageBand === 'veteran') return 35;
   return 28;
 }
 
-function trendSentence(change: number | null, tvl: number): string {
-  const book = fmtUsd(tvl);
-  if (change === null) return `The record shows ${book} of TVL and no 7-day change, so do not add past the probe.`;
-  const pct = fmtPct(change);
-  if (change > 15) return `The record shows ${book} of TVL and a 7-day change of ${pct}. TVL is rising; still do not add past the probe during the hold.`;
-  if (change < -10) return `The record shows ${book} of TVL and a 7-day change of ${pct}. TVL is falling, so do not add past the probe.`;
-  return `The record shows ${book} of TVL and a 7-day change of ${pct}. Keep the probe at the funded size.`;
+function pullFor(capital: number, changeBand: ChangeBand): number {
+  const rate = changeBand === 'surge' ? 0.08 : changeBand === 'down' || changeBand === 'sharp-down' ? 0.2 : 0.12;
+  return Math.max(10, Math.round((capital * rate) / 10) * 10);
 }
 
 interface Bit {
@@ -588,295 +774,461 @@ function step(bit: Bit): string {
   return `${bit.text} Cost: ${bit.cost}. Time: ${bit.time}.`.replace(/\s+/g, ' ').trim();
 }
 
-function primaryBit(c: FarmCtx): Bit {
-  const cap = dollars(c.capital);
-  const gas = money(c.gas);
-  const where = `${c.name} on ${c.chain}`;
-  let text: string;
-  switch (c.kind) {
-    case 'curate':
-      text = `Deposit ${cap} of USDC into the largest stablecoin vault ${where} lists. If several vaults are shown, pick the highest-TVL one denominated in USDC or another stable, not a volatile asset.`;
-      break;
-    case 'lend':
-      text = `Supply ${cap} of USDC to ${where}. Use the USDC market if it is listed; otherwise use the deepest stable market. Leave the collateral toggle off unless you take the borrow in the next step.`;
-      break;
-    case 'cdp':
-      text = `Deposit ${cap} of USDC as collateral on ${where}, or the volatile asset only if you already hold it. Mint nothing until the next step, and only if the app shows a liquidation ratio.`;
-      break;
-    case 'dex':
-      text = `Add ${cap} of liquidity on ${where} in a stable pair if one exists (USDC and another stable), in the deepest pool. If every pool is volatile, add half that size.`;
-      break;
-    case 'perp':
-      text = `Deposit ${cap} of USDC as margin on ${where}. Do not open a position in this step; the margin has to sit there before the hedge.`;
-      break;
-    case 'predict':
-      text = `Deposit ${cap} of USDC as trading balance on ${where}. Leave it unfilled until you pick one market in the next step.`;
-      break;
-    case 'yield':
-      text = `Deposit ${cap} of USDC into the highest-TVL USDC vault on ${where}. Skip any vault whose lock is longer than the ${c.hold}-day hold.`;
-      break;
-    case 'basis':
-      text = `Deposit ${cap} of USDC into the basis or funding vault ${c.name} marks as its primary stable strategy on ${c.chain}. Do not open a directional leg.`;
-      break;
-    case 'rwa':
-      text = `On ${where}, finish the eligibility check before sending funds. If it requires a KYC pass you cannot complete, stop with nothing deposited. If it is permissionless, buy ${cap} of the RWA product with USDC.`;
-      break;
-    case 'stake':
-      text = `Stake ${cap} of the asset ${c.name} accepts on ${c.chain} and keep the receipt in the same wallet. If the app wants a liquid-staking receipt you do not hold, stop.`;
-      break;
-    case 'insure':
-      text = `Buy the smallest cover ${c.name} sells on ${c.chain}, paid in USDC, for about the ${c.hold}-day hold. Skip the purchase if the quoted premium is over ${dollars(Math.max(8, Math.round(c.capital * 0.1)))}.`;
-      break;
-    case 'pay':
-      text = `Fund ${where} with ${cap} of USDC. If it is a Lightning-style payment app, open one channel or deposit to its balance; if it is a card, fund the on-chain balance only.`;
-      break;
-    case 'chain':
-      text = `Move ${cap} of USDC onto ${c.name} through the on-ramp the app itself links. If there is no on-ramp, buy only the gas the next transfer needs and do not hunt a third-party bridge.`;
-      break;
-    case 'gov':
-      text = `Stake or lock ${cap} in the live incentives contract ${where} shows. If the only lock is longer than 60 days, use the unlocked pool or skip.`;
-      break;
-    case 'stable':
-      text = `Wrap ${cap} of the underlying stable ${c.name} names, on ${c.chain}, and hold the wrapped asset in the same wallet.`;
-      break;
-    case 'bridge':
-      text = `Bridge ${cap} of USDC through ${c.name} to ${c.chain} and wait for the destination credit before doing anything else. Use only the app's own route.`;
-      break;
-    case 'btc':
-      text = `Use ${c.name} on ${c.chain} only with BTC you already hold, capped at about ${cap} of value. Do not buy BTC just to farm. If you hold none, skip the position.`;
-      break;
-    case 'cedefi':
-      text = `Keep the position on the on-chain leg of ${where}. Deposit ${cap} of USDC there. If the app asks you to move funds to a centralized account, stop.`;
-      break;
-    case 'otc':
-      text = `Place one quote or one trade of ${cap} on ${where}, in a stable pair if one is listed. Do not leave an open quote larger than that.`;
-      break;
-    case 'nft':
-      text = `Place one bid or one listing of about ${cap} on ${where}, on a collection the app already shows as liquid. Cancel it yourself if it does not fill the same week.`;
-      break;
-    case 'launch':
-      text = `On ${where}, commit at most ${cap} if a sale is open. If no sale is open, the action is a registration or a staking deposit of ${cap} in the contract the app names, and nothing more.`;
-      break;
-    case 'index':
-      text = `Mint ${cap} of the index ${c.name} offers on ${c.chain}, using USDC. Note the token weights the app shows before you confirm.`;
-      break;
-    case 'privacy':
-      text = `Deposit ${cap} of USDC into ${where}. If the app has a shielded pool, shield this deposit; if it does not, use the ordinary pool.`;
-      break;
+function actionLine(p: FarmProfile): string {
+  const cap = dollars(p.capital);
+  const chain = p.farm.name;
+  const name = p.name;
+  switch (p.category) {
+    case 'Lending':
+      return `Supply ${cap} of USDC to the money market ${name} lists on ${chain}, and leave the collateral toggle off. Do not borrow in this step.`;
+    case 'Uncollateralized Lending':
+      return `Lend ${cap} of USDC into ${name}'s unsecured pool on ${chain} only if displayed utilization is under 90 percent. Do not post collateral that pool does not take.`;
+    case 'CDP':
+      return `Deposit ${cap} of USDC as collateral in ${name} on ${chain} and mint nothing yet. Mint later only if a liquidation ratio is on the screen.`;
+    case 'CDP Manager':
+      return `Open one vault through ${name} on ${chain} with ${cap} of USDC and stop on the confirmation screen. Do not let the manager pick a vault you did not read.`;
+    case 'Collateral Management':
+      return `Post ${cap} of USDC to the collateral account ${name} names on ${chain} and take no loan against it today.`;
+    case 'Collateral Markets':
+      return `Bid ${cap} of USDC into one collateral listing on ${name} (${chain}). Do not cross a second listing.`;
+    case 'Risk Curators':
+      return `Deposit ${cap} of USDC into the largest stable vault ${name} lists on ${chain}. Read that vault's market list before you confirm, and stop if you cannot name the markets.`;
+    case 'Onchain Capital Allocator':
+      return `Allocate ${cap} of USDC into ${name}'s stable sleeve on ${chain}. If the only sleeve holds a volatile asset, skip the deposit.`;
+    case 'RWA':
+      return `On ${name} (${chain}), finish the eligibility check before any transfer. If it wants a KYC pass you cannot complete, stop with nothing sent. If it is permissionless, buy ${cap} of the product with USDC.`;
+    case 'Dexs':
+      return `Add ${cap} of liquidity on ${name} (${chain}) in a stable pair if one exists, in the deepest pool. If every pool is volatile, add half that size instead.`;
+    case 'Derivatives':
+      return `Deposit ${cap} of USDC as margin on ${name} (${chain}) and do not open a position in this step. Idle margin is the footprint.`;
+    case 'Options':
+      return `Buy one defined-risk option on ${name} (${chain}) with about a fifth of ${cap}, and leave the rest as unused margin. Do not sell an option.`;
+    case 'Interest Rate Derivatives':
+      return `Enter the rate ${name} shows as its primary side on ${chain}, for ${cap}, and do not stack a second tenor.`;
+    case 'Options Vault':
+      return `Deposit ${cap} into a covered vault on ${name} (${chain}) only if the option it sells is fully collateralized. Skip a naked vault.`;
+    case 'Prediction Market':
+      return `Deposit ${cap} of USDC as trading balance on ${name} (${chain}) and leave it unfilled until you have chosen one market.`;
+    case 'NFT Marketplace':
+      return `Place one bid of about ${cap} on ${name} (${chain}), on a collection the app already shows as liquid. Cancel it yourself if it does not fill this week.`;
+    case 'OTC Marketplace':
+      return `Post one quote of ${cap} on ${name} (${chain}) in a stable pair. Do not leave a quote larger than that working overnight.`;
+    case 'Launchpad':
+      return `On ${name} (${chain}), commit at most ${cap} if a sale is open. If no sale is open, register or stake in the contract the app names, and stop there.`;
+    case 'Basis Trading':
+      return `Deposit ${cap} of USDC into the basis or funding vault ${name} marks as its stable strategy on ${chain}. Do not open a directional leg.`;
+    case 'Yield':
+      return `Deposit ${cap} of USDC into the highest-TVL USDC vault on ${name} (${chain}) whose lock is shorter than the ${p.hold}-day hold.`;
+    case 'Yield Aggregator':
+      return `Deposit ${cap} of USDC into the ${name} vault on ${chain} that routes to the most TVL, and reject a route you cannot expand on the screen.`;
+    case 'Farm':
+      return `Stake ${cap} of USDC in the stable farm ${name} marks as primary on ${chain}. Skip a farm that pays only a token you would have to sell.`;
+    case 'Leveraged Farming':
+      return `Open ${name} on ${chain} at 1.2x or less with ${cap} of USDC. If the app's minimum leverage is above 1.5x, skip it.`;
+    case 'Liquidity Manager':
+      return `Hand ${cap} of USDC to ${name}'s stable range on ${chain}. Do not set a range yourself unless the app forces one.`;
+    case 'Indexes':
+      return `Mint ${cap} of the index ${name} offers on ${chain}, using USDC. Write down the weights on the screen before you confirm.`;
+    case 'Staking Pool':
+      return `Stake ${cap} of the asset ${name} accepts on ${chain} and keep the receipt in the same wallet. If it wants a liquid-staking receipt you do not hold, stop.`;
+    case 'Restaking':
+      return `Restake on ${name} (${chain}) only a receipt you already hold, capped near ${cap}. Do not buy a receipt in order to restake it.`;
+    case 'Anchor BTC':
+      return `Use ${name} on ${chain} only with BTC you already hold, capped near ${cap}. Do not buy BTC to create the position.`;
+    case 'Decentralized BTC':
+      return `Lock or wrap on ${name} (${chain}) only BTC you already hold, capped near ${cap}. If you hold none, skip the row.`;
+    case 'CeDeFi':
+      return `Keep ${cap} of USDC on the on-chain leg of ${name} (${chain}). If the app asks you to move funds to a centralized account, stop.`;
+    case 'Payments':
+      return `Fund ${name} on ${chain} with ${cap} of USDC. If it is a channel-style app, open one channel. Do not pay a third party.`;
+    case 'Crypto Card Issuer':
+      return `Fund the on-chain card balance of ${name} on ${chain} with ${cap} of USDC. Do not turn on off-chain spending during the hold.`;
+    case 'Chain':
+      return `Move ${cap} of USDC onto ${name} through the ramp the app itself links. If it links none, buy only the gas the next transfer needs.`;
+    case 'Stablecoin Wrapper':
+      return `Wrap ${cap} of the underlying stable ${name} names on ${chain}, and hold the wrapped asset in the same wallet.`;
+    case 'Dual-Token Stablecoin':
+      return `Mint the stable side of ${name} on ${chain} with ${cap} of USDC. Do not buy the volatile twin.`;
+    case 'Cross Chain Bridge':
+      return `Bridge ${cap} of USDC through ${name}'s own route on ${chain} and wait for the destination credit before any other action.`;
+    case 'Governance Incentives':
+      return `Lock or stake ${cap} in the live incentives contract ${name} shows on ${chain}. If the only lock is longer than 60 days, use the unlocked pool or skip.`;
+    case 'Insurance':
+      return `Buy the smallest cover ${name} sells on ${chain}, paid in USDC, for about the ${p.hold}-day hold. Skip it if the quoted premium is over a tenth of ${cap}.`;
+    case 'Privacy':
+      return `Deposit ${cap} of USDC into ${name} on ${chain}. If it has a shielded pool, shield this deposit. If it does not, use the ordinary pool.`;
     default:
-      text = `Deposit ${cap} of USDC into the primary pool or vault ${where} shows. If there is no USDC market, use the deepest stable market it lists.`;
+      return `Deposit ${cap} of USDC into the primary pool ${name} shows on ${chain}. If there is no USDC market, use the deepest stable market and stop.`;
   }
-  return { text, cost: `${cap} stays in the position, plus about ${gas} of gas`, time: '20 minutes' };
 }
 
-function secondBit(c: FarmCtx): Bit {
-  const gas = money(c.gas);
-  const extra = dollars(Math.max(10, Math.round((c.capital * 0.15) / 10) * 10));
-  const pull = dollars(Math.max(10, Math.round((c.capital * 0.1) / 10) * 10));
-  if (c.gas >= 5) {
-    const text = `Gas on ${c.chain} is about ${gas} a transaction, so do not add a second move on ${c.name}. The first action is the whole footprint; the weekly touch below is the only repeat.`;
-    return { text, cost: `no second transaction, so no extra gas today`, time: '5 minutes to decide to skip it' };
-  }
-  let text: string;
-  let cost: string;
-  switch (c.kind) {
-    case 'lend':
-      text = `Borrow 20% of the supplied value in a stablecoin on ${c.name} and stop if the health factor would fall under 2.0. Leave the borrow open so the address shows both a supply and a borrow.`;
-      cost = `interest on the borrowed stable for the hold, plus about ${gas} of gas`;
-      break;
-    case 'cdp':
-      text = `Mint about 25% of the collateral value in the stable ${c.name} issues, and only if the resulting ratio is at least twice the liquidation ratio. If the app shows no ratio, mint nothing.`;
-      cost = `stability fees on the minted amount for the hold, plus about ${gas} of gas`;
-      break;
-    case 'dex':
-      text = `Swap about ${pull} through the same pool on ${c.name}, then leave the liquidity in place. The address should show both a liquidity add and a swap.`;
-      cost = `the swap fee on ${pull}, plus about ${gas} of gas`;
-      break;
-    case 'perp':
-      text = `Open one hedge of about $20 notional on ${c.name} with a stop, then close it before the week ends. Do not leave a directional position overnight.`;
-      cost = `trading fees near 0.1% of $20 notional, plus about ${gas} of gas; the hedge can lose a few dollars`;
-      break;
-    case 'predict':
-      text = `Buy about ${pull} of one outcome on a liquid ${c.name} market priced under 65%, and leave the rest of the balance unused. One market only.`;
-      cost = `${pull} is at risk until the market resolves or you sell, plus about ${gas} of gas`;
-      break;
-    case 'stake':
-      text = `If ${c.name} allows an instant exit, unstake ${pull} and stake it again so the receipt moves. If the exit is delayed, leave the full stake and do not start a second queue.`;
-      cost = `about ${gas} of gas if you round-trip ${pull}; nothing extra if you leave it`;
-      break;
-    case 'insure':
-      text = `Read the cover terms on ${c.name} and write down the expiry and the exclusion list. Do not buy a second policy.`;
-      cost = `nothing further if the premium was acceptable`;
-      break;
-    case 'pay':
-      text = `Send two payments of $5 from ${c.name} to an address you control, then leave the rest of the balance in place.`;
-      cost = `routing or transfer fees, which should be under $1, plus about ${gas} of gas`;
-      break;
-    case 'chain':
-      text = `Send one transfer of ${pull} on ${c.name} to a second address you control, then send it back. That is the footprint on a chain that has no token of its own on record.`;
-      cost = `about ${money(c.gas * 2)} of gas for the two transfers`;
-      break;
-    case 'gov':
-      text = `If ${c.name} has a live vote, cast it with this wallet. If it does not, add ${pull} to the same contract and withdraw it, so the address has two actions.`;
-      cost = `about ${gas} of gas; a vote should not move funds`;
-      break;
-    case 'stable':
-      text = `Unwrap ${pull} of the wrapped asset on ${c.name} in the same week, so the address has both a wrap and an unwrap.`;
-      cost = `${pull} returns to the underlying stable, plus about ${gas} of gas`;
-      break;
-    case 'bridge':
-      text = `Bridge ${pull} back through ${c.name} the same week, after the first credit arrives. Do not start a second route.`;
-      cost = `the bridge fee on ${pull}, plus about ${gas} of gas on the return leg`;
-      break;
-    case 'btc':
-      text = `Move ${pull} of the position out of ${c.name} and back only if the exit is instant. If it is not, leave the BTC where it is.`;
-      cost = `about ${gas} of gas if you move it; nothing if you leave it`;
-      break;
-    case 'rwa':
-      text = `If the ${c.name} position is transferable, send ${pull} to a second address you control and back. If it is not transferable, the eligibility check plus the purchase is the footprint.`;
-      cost = `about ${gas} of gas if a transfer is possible; nothing if it is not`;
-      break;
-    case 'cedefi':
-      text = `Withdraw ${pull} from the on-chain leg of ${c.name} and deposit it again. Do not withdraw to the centralized account.`;
-      cost = `${pull} comes back, plus about ${money(c.gas * 2)} of gas`;
-      break;
-    case 'otc':
-      text = `Cancel any unfilled ${c.name} quote before the day ends, or fill only the ${pull} you already sized. Do not refresh the quote at a larger size.`;
-      cost = `about ${gas} of gas to cancel; a fill uses the quote you already posted`;
-      break;
-    case 'nft':
-      text = `Cancel the ${c.name} bid or listing if it has not filled. Do not raise it.`;
-      cost = `about ${gas} of gas to cancel`;
-      break;
-    case 'launch':
-      text = `If you committed to a ${c.name} sale, leave that commitment and do not add a second wallet. If you only registered, that registration is the second record.`;
-      cost = `no further capital`;
-      break;
-    case 'index':
-      text = `Redeem ${pull} of the ${c.name} index the same week so the address has both a mint and a redeem.`;
-      cost = `${pull} returns to USDC, plus about ${gas} of gas`;
-      break;
-    case 'privacy':
-      text = `If ${c.name} has a shielded pool, make one shielded transfer of ${pull} and one unshielded transfer of ${pull}. If it does not, one ordinary transfer of ${pull} is enough.`;
-      cost = `about ${money(c.gas * 2)} of gas`;
-      break;
+function hazardLine(category: string | null): string {
+  switch (category) {
+    case 'Lending':
+      return 'If you later borrow, repay before the health factor falls under 1.5. A liquidation erases the probe.';
+    case 'Uncollateralized Lending':
+      return 'An unsecured pool can socialize a default. If the loss-sharing waterfall is one you do not accept, exit before it can trigger.';
+    case 'CDP':
+      return 'If you mint later, repay when the ratio moves inside 1.5 times the liquidation ratio.';
+    case 'CDP Manager':
+      return 'A manager that rebalances without a fresh confirmation is outside this probe. Turn that off or leave.';
+    case 'Collateral Management':
+      return 'Do not let the collateral be rehypothecated into a venue that was not named on the deposit screen.';
+    case 'Collateral Markets':
+      return 'A resting bid can be filled against you. Leave no bid you cannot afford to have hit.';
+    case 'Risk Curators':
+      return 'Curator allocations change without a vote. If the vault market list changes during the hold, exit.';
+    case 'Onchain Capital Allocator':
+      return 'An allocator can rotate into a venue you did not underwrite. If the sleeve changes, exit.';
+    case 'RWA':
+      return 'A permissioned product can freeze a wallet. Use a wallet that holds nothing else.';
+    case 'Dexs':
+      return 'Divergence on a volatile pool can exceed the probe. If you found no stable pair, exit at the first check when the position is down more than 5 percent.';
+    case 'Derivatives':
+      return 'Do not leave a position open overnight. A trade is not the footprint. Idle margin is.';
+    case 'Options':
+      return 'One defined-risk option is the cap. Do not roll it, and do not sell a naked option.';
+    case 'Interest Rate Derivatives':
+      return 'If a margin call would take more than the probe, the position is over the cap. Close it.';
+    case 'Options Vault':
+      return 'A vault that sells options can be assigned. If assignment would call more than the probe, exit.';
+    case 'Prediction Market':
+      return 'One market is the cap. Do not average down, and do not open a second market with the unused balance.';
+    case 'NFT Marketplace':
+      return 'An unfilled bid is still an offer. Cancel it before the day ends if it has not filled.';
+    case 'OTC Marketplace':
+      return 'Cancel the quote before the day ends if it has not filled. Do not refresh it larger.';
+    case 'Launchpad':
+      return 'Do not add a second wallet to a sale. One commitment is the whole farm.';
+    case 'Basis Trading':
+      return 'If the book adds a directional leg, it is no longer the trade you opened. Close it.';
+    case 'Yield':
+      return 'A lock you cannot exit before the hold ends is not a probe. Skip that vault.';
+    case 'Yield Aggregator':
+      return 'If the aggregator adds a strategy you cannot name, withdraw.';
+    case 'Farm':
+      return 'Emission tokens are not part of the probe. Do not buy them and do not compound them into a larger position.';
+    case 'Leveraged Farming':
+      return 'If leverage drifts above 1.5x, delever before the next check. A liquidation is not an acceptable cost.';
+    case 'Liquidity Manager':
+      return 'If the manager moves the range into a volatile pair, withdraw.';
+    case 'Indexes':
+      return 'If the weights move by more than ten points from what you wrote down, redeem.';
+    case 'Staking Pool':
+      return 'The staked asset can move in price. A liquid receipt is not a reason to add.';
+    case 'Restaking':
+      return 'Restaking adds slashing on top of the receipt. Do not restake a second receipt.';
+    case 'Anchor BTC':
+      return 'Losing the bitcoin is not an acceptable cost. The exit has to be one you have already tested with this small amount.';
+    case 'Decentralized BTC':
+      return 'A wrap you cannot redeem for the bitcoin you put in is not a position. Test a tiny redeem first.';
+    case 'CeDeFi':
+      return 'Any screen that asks for a centralized deposit, a seed phrase, or a support transfer is out of scope. Stop.';
+    case 'Payments':
+      return 'Do not send the balance to a person. Transfers to yourself are the footprint, and then it sits.';
+    case 'Crypto Card Issuer':
+      return 'Do not spend the balance off-chain. An off-chain swipe is not a farm action and it is hard to reverse.';
+    case 'Chain':
+      return 'A chain with no token on record is not a promise of a gas-token airdrop. Keep every transfer inside wallets you control.';
+    case 'Stablecoin Wrapper':
+      return 'If the wrapped asset trades more than 1 percent off the stable you put in, unwrap.';
+    case 'Dual-Token Stablecoin':
+      return 'Do not buy the volatile twin because the stable side looks quiet. The twin is not the probe.';
+    case 'Cross Chain Bridge':
+      return 'Do not send a second bridge transfer until the first credit is final. Two in-flight transfers are how a bridge position gets stuck.';
+    case 'Governance Incentives':
+      return 'A lock longer than the hold traps the probe. Use the unlocked side or do not enter.';
+    case 'Insurance':
+      return 'Cover that excludes the failure you care about is not a position. If the exclusion list is the whole risk, do not pay the premium.';
+    case 'Privacy':
+      return 'Do not shield more than the probe, and do not use a mixer the app did not itself present.';
     default:
-      text = `Deposit another ${extra} into ${c.name} and withdraw ${pull} the same week, so the address has both a deposit and a withdrawal.`;
-      cost = `about ${money(c.gas * 2)} of gas; ${pull} returns`;
+      return 'If the app asks you to send funds to a person, a custodian you do not recognize, or a site that offers to claim for you, stop.';
   }
-  return { text, cost, time: '10 minutes' };
 }
 
-function riskBit(c: FarmCtx): Bit {
-  let specific: string;
-  switch (c.kind) {
-    case 'lend':
-      specific = 'If the health factor on this borrow falls under 1.5, repay before doing anything else. A liquidation would erase the probe.';
-      break;
-    case 'cdp':
-      specific = 'If the collateral ratio moves inside 1.5 times the liquidation ratio, repay the minted stable before the weekly touch.';
-      break;
-    case 'dex':
-      specific = 'On a volatile pool, divergence loss can exceed a farm. If you could not find a stable pair, treat the position as speculative and exit at the first weekly check if it is down more than 5%.';
-      break;
-    case 'perp':
-      specific = 'A stop that does not fill is still an open position. If the hedge is open at the end of the day, close it at the market.';
-      break;
-    case 'predict':
-      specific = 'One market is the cap. Do not average down, and do not add a second market with the unused balance.';
-      break;
-    case 'curate':
-      specific = `Read the vault market list on ${c.name} before any second deposit. If you cannot name the markets it allocates to, stop after the first deposit. Curator allocations change without a vote.`;
-      break;
-    case 'rwa':
-      specific = 'A permissioned product can freeze a wallet. Do not send more than the probe, and do not use a wallet that holds anything else.';
-      break;
-    case 'stake':
-      specific = 'The staked asset can move in price. The probe is the cap; do not add because the receipt is liquid.';
-      break;
-    case 'insure':
-      specific = 'Cover that excludes the failure you care about is not a position. If the exclusion list is the whole risk, do not pay the premium.';
-      break;
-    case 'bridge':
-      specific = 'Do not bridge again until the first credit is final. A second in-flight transfer is how bridge farms get stuck.';
-      break;
-    case 'btc':
-      specific = 'This category is a bitcoin product. Losing the BTC is not an acceptable farm cost, so the exit has to be one you have already tested with the small amount.';
-      break;
-    case 'cedefi':
-      specific = 'Any screen that asks for a centralized deposit, a seed phrase, or a "support" transfer is out of scope. Stop.';
-      break;
-    case 'chain':
-      specific = 'A chain with no token on record is not a promise of a gas-token airdrop. Keep the transfer inside wallets you control.';
-      break;
-    default:
-      specific = `If ${c.name} asks you to send funds to a person, a custodian you do not recognize, or a site that offers to claim for you, stop.`;
+function tvlClause(p: FarmProfile): string {
+  const book = fmtUsd(p.tvl);
+  switch (p.tvlBand) {
+    case 'mega':
+      return `TVL is ${book}, a billion-dollar book. The probe is a footprint you can exit in one transaction, not a share of that book.`;
+    case 'large':
+      return `TVL is ${book}. The book can absorb the probe. Do not size up just because the pool looks deep.`;
+    case 'mid':
+      return `TVL is ${book}, a mid-size book. The probe should clear without moving the market you use.`;
+    case 'modest':
+      return `TVL is ${book}. A larger add would be a visible share of a modest pool, so the probe is the cap.`;
+    case 'small':
+      return `TVL is ${book}, near the bottom of this board. Skip the market if it shows less than the probe on your side.`;
   }
-  const shock = c.change !== null && (c.change > 250 || c.change < -80) ? ' The 7-day move is a shock, so this is a short probe and not a size-up.' : '';
-  return { text: `${specific} ${trendSentence(c.change, c.tvl)}${shock}`, cost: 'nothing if you keep the limit', time: '10 minutes to check' };
 }
 
-/** Seven steps: fund, act, second footprint, limit, weekly cadence, log, exit. */
-export function farmSteps(p: SnapshotProtocol, age: number | null, confidence: number, asOf: string): string[] {
-  const picked = pickChain(p.chains);
-  const capital = capitalFor(p.tvl_usd, confidence, p.change_7d, picked.gas);
-  const hold = holdFor(age, p.change_7d);
-  const weeks = Math.ceil(hold / 7);
-  const ctx: FarmCtx = {
-    name: p.name,
-    chain: picked.name,
-    gas: picked.gas,
-    onCard: picked.onCard,
-    capital,
-    hold,
-    weeks,
-    tvl: p.tvl_usd,
-    change: p.change_7d,
-    chainCount: p.chains.length,
-    wallet: walletFor(picked.name),
-    asOf,
-    ethOnRecord: p.chains.includes('Ethereum') && picked.name !== 'Ethereum',
-    kind: kindOf(p.category),
-  };
-  const chainWord = ctx.chainCount === 1 ? 'chain is' : 'chains are';
-  const gasClause = ctx.onCard
-    ? `the cheapest chain on the desk gas card at about ${money(ctx.gas)} a transaction`
-    : `not on the desk gas card, so gas is budgeted at $1.00 a transaction`;
-  const ethClause = ctx.ethOnRecord ? ' Ethereum is also on the record at about $14 a transaction, which is why it is not the farm chain.' : '';
-  const fund: Bit = {
-    text: `Open ${ctx.wallet}. ${ctx.chainCount} ${chainWord} on the record; farm on ${ctx.chain}, ${gasClause}.${ethClause} Fund ${dollars(capital)} of USDC and leave ${money(ctx.gas * 4)} for about four transactions. The snapshot date is ${asOf}.`,
-    cost: `${dollars(capital)} of USDC plus ${money(ctx.gas * 4)} of gas`,
-    time: '15 minutes',
-  };
-  const weekly: Bit = {
-    text: `Once a week for ${weeks} weeks, do one small action on the same ${p.name} position: move about 10% of the probe in and back, or a zero claim if the app has nothing to claim. Review on day ${hold}, counting from ${asOf}.`,
-    cost: `about ${money(ctx.gas)} of gas a week, ${money(ctx.gas * weeks)} over the hold, on top of the probe that stays in`,
-    time: '10 minutes a week',
-  };
-  const log: Bit = {
-    text: `Write the wallet, the ${p.name} position, every transaction hash and the dates in a farm log. If ${p.name} publishes its own points or rewards page, open only that page. Do not pay anyone to register a wallet or to claim.`,
-    cost: 'nothing',
-    time: '10 minutes',
-  };
-  const exit: Bit = {
-    text: `On day ${hold}, withdraw the full ${p.name} balance to the same wallet and then to your treasury wallet. If the app imposes a withdrawal delay, start the exit that many days earlier. Keep the farm log.`,
-    cost: `about ${money(ctx.gas)} of gas, or two transactions if there is a delay`,
-    time: '15 minutes, plus any delay the app states',
-  };
-  const steps = [fund, primaryBit(ctx), secondBit(ctx), riskBit(ctx), weekly, log, exit].map(step);
-  for (const s of steps) {
-    if (s.length < 20 || s.length > 600) throw new Error(`${p.slug} farm step is ${s.length} characters: ${s.slice(0, 140)}`);
+function changePrimaryClause(p: FarmProfile): string {
+  if (p.change === null) return 'With no 7-day print, pick the deepest stable market and do not switch markets later in the hold.';
+  const pct = fmtPct(p.change);
+  switch (p.changeBand) {
+    case 'shock-up':
+      return `Ignore the ${pct} week when you pick the market. Use the deepest book, not the vault that just printed the inflow.`;
+    case 'shock-down':
+      return `The ${pct} week can be a broken print or a run. Use the deepest market still open, and stop if withdrawals are paused.`;
+    case 'surge':
+      return `The week is ${pct}, a fast rise. Prefer the market with the most TVL, not the one that grew the fastest.`;
+    case 'up':
+      return `The week is ${pct}, a rise. That rise does not earn a larger deposit than the probe.`;
+    case 'flat':
+      return `The week is ${pct}, flat. Nothing in that print says to change the size after you confirm.`;
+    case 'down':
+      return `The week is ${pct}, down. If the market you wanted is the one that fell, use the next deepest stable market.`;
+    case 'sharp-down':
+      return `The week is ${pct}, a sharp drop. Use a stable market only, and cancel if the deposit does not show within an hour.`;
+    default:
+      return 'With no 7-day print, pick the deepest stable market and do not switch markets later in the hold.';
   }
+}
+
+function changeFundClause(p: FarmProfile): string {
+  if (p.change === null) return 'No 7-day change is on the record, so this funding is the whole probe and you do not scale it from a chart.';
+  const pct = fmtPct(p.change);
+  switch (p.changeBand) {
+    case 'shock-up':
+      return `The 7-day change is ${pct}, a shock rise above +250 percent. Fund the shock size, and do not add.`;
+    case 'shock-down':
+      return `The 7-day change is ${pct}, a shock drop past -80 percent. Fund the shock size, and do not average down.`;
+    case 'surge':
+      return `The 7-day change is ${pct}, a fast rise. Fund the band, but any later add-on is a small slice, not a double.`;
+    case 'up':
+      return `The 7-day change is ${pct}, a rise. Fund the probe and do not chase it higher during the hold.`;
+    case 'flat':
+      return `The 7-day change is ${pct}, a flat week. Fund the probe and leave that size alone.`;
+    case 'down':
+      return `The 7-day change is ${pct}, a down week. Fund the probe and do not add if the next week is red too.`;
+    case 'sharp-down':
+      return `The 7-day change is ${pct}, a sharp drop. Fund the reduced size and do not average down.`;
+    default:
+      return 'No 7-day change is on the record, so this funding is the whole probe and you do not scale it from a chart.';
+  }
+}
+
+function changeRisk(p: FarmProfile): string {
+  const cap = dollars(p.capital);
+  if (p.change === null) return 'There is no 7-day change to judge a drawdown against. Any loss over 5 percent of the probe is the exit.';
+  const pct = fmtPct(p.change);
+  switch (p.changeBand) {
+    case 'shock-up':
+      return `The ${pct} inflow can reverse inside a week. A 10 percent drawdown on the probe ends the farm the same day.`;
+    case 'shock-down':
+      return `The ${pct} drop is already a shock. Another down week ends the farm. Do not average down.`;
+    case 'surge':
+      return `Chasing a ${pct} week is how a probe becomes a loss. The cap stays ${cap} even if the points rate looks higher.`;
+    case 'up':
+      return `A ${pct} rise is not yield you have earned. If the position is down 8 percent at a check, exit.`;
+    case 'flat':
+      return `The week was ${pct} and flat. A later week worse than -15 percent ends the hold early.`;
+    case 'down':
+      return `The week was already ${pct}. One more down week of 10 percent or worse ends the farm.`;
+    case 'sharp-down':
+      return `The week was ${pct}. This is a probe of a falling book. Exit at the first check if withdrawals slow.`;
+    default:
+      return 'There is no 7-day change to judge a drawdown against. Any loss over 5 percent of the probe is the exit.';
+  }
+}
+
+function ageSentence(p: FarmProfile): string {
+  if (p.age === null) return 'No listing date is on the record, so age is not a reason to stay or to size up.';
+  if (p.ageBand === 'new') return `Listed ${p.age} days ago. A new listing can change its markets during the hold, which is why the halfway check is on the plan.`;
+  if (p.ageBand === 'young') return `Listed ${p.age} days ago. That is long enough to have a market and short enough that the app can still change under you.`;
+  if (p.ageBand === 'seasoned') return `Listed ${p.age} days, about ${(p.age / 365).toFixed(1)} years, with no token on the record. Longevity is the base case, not a countdown.`;
+  return `Listed ${p.age} days, over three years, and still no token on the record. Do not raise the probe because the listing is old.`;
+}
+
+function fundBit(p: FarmProfile): Bit {
+  const cap = dollars(p.capital);
+  const gas4 = money(p.farm.gas * 4);
+  const where = p.farm.onCard
+    ? `${p.farm.name}, the cheapest chain on the desk gas card at about ${money(p.farm.gas)} a transaction`
+    : `${p.farm.name}, which is not on the desk gas card, so gas is budgeted at $1.00 a transaction`;
+  const book = p.chainCount === 1 ? `The only chain on the record is ${where}.` : `${p.chainCount} chains are on the record. Farm on ${where}.`;
+  let sizing: string;
+  if (p.tier === 'high') sizing = `Confidence is high at ${p.confidence}/100, so the probe is the full band for this TVL, ${cap} of USDC, and the cadence is weekly.`;
+  else if (p.tier === 'medium') sizing = `Confidence is medium at ${p.confidence}/100, so the probe is ${cap} of USDC, about three quarters of the band, reviewed every ten days rather than as a standing weekly job.`;
+  else sizing = `Confidence is low at ${p.confidence}/100, so the probe is ${cap} of USDC, under half the band. One review, then an exit. Do not build a weekly routine.`;
+  const text = `Open ${p.wallet}. ${book} ${sizing} ${changeFundClause(p)} Leave ${gas4} for about four transactions. The snapshot date is ${p.asOf}.`;
+  return { text, cost: `${cap} of USDC plus ${gas4} of gas`, time: '15 minutes' };
+}
+
+function primaryBit(p: FarmProfile): Bit {
+  const text = `${actionLine(p)} ${tvlClause(p)} ${changePrimaryClause(p)}`;
+  return { text, cost: `${dollars(p.capital)} stays in the position, plus about ${money(p.farm.gas)} of gas`, time: '20 minutes' };
+}
+
+function secondBit(p: FarmProfile): Bit {
+  const pull = dollars(p.pull);
+  if (p.second === null) {
+    const text = `${p.name} lists only ${p.farm.name}, so there is no second chain on its record to use. The second action stays on ${p.farm.name}: withdraw ${pull} and deposit it again in the same market.`;
+    return { text, cost: `about ${money(p.farm.gas * 2)} of gas; ${pull} returns`, time: '10 minutes' };
+  }
+  const shocked = p.changeBand === 'shock-up' || p.changeBand === 'shock-down' || p.changeBand === 'sharp-down';
+  if (shocked) {
+    const pct = p.change === null ? 'unreported' : fmtPct(p.change);
+    const text = `${p.second.name} is the second chain on ${p.name}'s own list. Do not fund ${p.second.name} while the 7-day change is ${pct}. Keep the only footprint on ${p.farm.name} until a later week is inside a normal band.`;
+    return { text, cost: `nothing on ${p.second.name} today`, time: '5 minutes to note the chain and skip it' };
+  }
+  const walletNote = p.sameWallet
+    ? `The wallet from the first step also signs on ${p.second.name}.`
+    : `Open ${walletFor(p.second.name)} for this step. The first wallet does not sign on ${p.second.name}.`;
+  const text = `Leave a second footprint on ${p.second.name}, which ${p.name} actually lists. Move ${pull} of USDC there and repeat a smaller version of the same action. ${walletNote} Gas on ${p.second.name} is about ${money(p.second.gas)} a transaction.`;
+  return { text, cost: `about ${money(p.second.gas)} of gas, and ${pull} you can bring back`, time: '15 minutes' };
+}
+
+function riskBit(p: FarmProfile): Bit {
+  const tier = p.tier === 'low'
+    ? 'Low confidence means this probe is the most you send, even if the app shows a points boost.'
+    : p.tier === 'medium'
+      ? 'Medium confidence means you do not raise the probe when you review it.'
+      : 'High confidence still does not mean you add past the probe.';
+  const text = `${hazardLine(p.category)} ${changeRisk(p)} ${ageSentence(p)} ${tier}`;
+  return { text, cost: 'nothing if you keep the cap', time: '10 minutes to check' };
+}
+
+function cadenceBit(p: FarmProfile): Bit {
+  const pct = p.change === null ? 'unreported' : fmtPct(p.change);
+  if (p.tier === 'low' || p.changeBand === 'sharp-down' || p.changeBand === 'shock-up' || p.changeBand === 'shock-down') {
+    const day = Math.max(7, Math.round(p.hold / 2));
+    const text = `One review on day ${day}, counting from ${p.asOf}, then the exit. The snapshot week was ${pct}. Move nothing unless withdrawals are paused, in which case you start the exit that day. A ${p.tier} confidence book does not get a weekly routine.`;
+    return { text, cost: `about ${money(p.farm.gas)} of gas if you have to move`, time: '10 minutes, once' };
+  }
+  if (p.tier === 'medium' || p.changeBand === 'down' || p.changeBand === 'unknown') {
+    const late = Math.max(10, p.hold - 7);
+    const text = `Check ${p.name} twice during the ${p.hold}-day hold, on day 10 and on day ${late}, counting from ${p.asOf}. Each check moves about a tenth of the probe, or is a zero claim if there is nothing to claim. The snapshot week was ${pct}. If the live week is another 15 points worse, stop early.`;
+    return { text, cost: `about ${money(p.farm.gas * 2)} of gas across the two checks`, time: '10 minutes, twice' };
+  }
+  const text = `Once a week for ${p.weeks} weeks, do one small action on the same ${p.name} position: move about a tenth of the probe in and back, or a zero claim if there is nothing to claim. The snapshot week was ${pct}. The weekly touch keeps the address active. It is not a reason to raise the ${dollars(p.capital)} cap. The last review is day ${p.hold} from ${p.asOf}.`;
+  return { text, cost: `about ${money(p.farm.gas)} of gas a week, ${money(p.farm.gas * p.weeks)} over the hold`, time: '10 minutes a week' };
+}
+
+function logBit(p: FarmProfile): Bit {
+  const text = `Write the wallet, the ${p.name} position, every transaction hash and the dates in a farm log. If ${p.name} publishes its own points page, open only that page. Do not pay anyone to register a wallet or to claim.`;
+  return { text, cost: 'nothing', time: '10 minutes' };
+}
+
+function exitBit(p: FarmProfile): Bit {
+  let when: string;
+  if (p.changeBand === 'shock-up' || p.changeBand === 'shock-down') when = `Exit on day ${p.hold}. A shock week does not get an extension.`;
+  else if (p.ageBand === 'new') when = `Exit on day ${p.hold}. A listing only ${p.age} days old does not get a longer hold.`;
+  else if (p.ageBand === 'veteran') when = `Exit on day ${p.hold}. ${p.age} days on the record with no token is not a reason to stay longer.`;
+  else if (p.age === null) when = `Exit on day ${p.hold}. There is no listing date, so the hold stays the default.`;
+  else when = `Exit on day ${p.hold}, counting from ${p.asOf}. The listing is ${p.age} days old.`;
+  const text = `${when} Withdraw the full ${p.name} balance to the same wallet and then to your treasury wallet. If the app imposes a withdrawal delay, start that many days earlier. Keep the farm log.`;
+  return { text, cost: `about ${money(p.farm.gas)} of gas, or two transactions if there is a delay`, time: '15 minutes, plus any delay the app states' };
+}
+
+function halfwayBit(p: FarmProfile): Bit {
+  const mid = Math.max(7, Math.round(p.hold / 2));
+  const text = `${p.name} was listed ${p.age} days ago, which is under 90. On day ${mid}, re-open the app and confirm the market you used still exists. If it does not, exit that day instead of waiting for day ${p.hold}.`;
+  return { text, cost: 'nothing if the market is still there', time: '10 minutes at the halfway point' };
+}
+
+function sizeBit(p: FarmProfile): Bit {
+  if (p.tvlBand === 'mega') {
+    const text = `${fmtUsd(p.tvl)} of TVL makes ${p.name} one of the large books. ${dollars(p.capital)} is the cap because a footprint has to leave in a single transaction. Do not scale the probe toward the implied value.`;
+    return { text, cost: 'no extra capital', time: '5 minutes to write the cap into the farm log' };
+  }
+  const text = `${fmtUsd(p.tvl)} of TVL puts ${p.name} near the bottom of the board. If the market shows less on your side than ${dollars(p.capital)}, cut the probe in half or skip the row.`;
+  return { text, cost: 'no extra capital', time: '5 minutes' };
+}
+
+/** Order, count, and which steps exist follow the protocol's own week, age, confidence, and TVL. */
+function compose(p: FarmProfile): Bit[] {
+  const fund = fundBit(p);
+  const act = primaryBit(p);
+  const second = secondBit(p);
+  const risk = riskBit(p);
+  const cadence = cadenceBit(p);
+  const log = logBit(p);
+  const exit = exitBit(p);
+  const size = p.tvlBand === 'mega' || p.tvlBand === 'small' ? sizeBit(p) : null;
+  if (p.changeBand === 'shock-up' || p.changeBand === 'shock-down') return [risk, fund, act, second, exit];
+  if (p.changeBand === 'sharp-down') return [risk, fund, act, second, cadence, exit];
+  if (p.tier === 'low') return [fund, risk, act, second, exit];
+  if (p.ageBand === 'new') return [fund, act, second, halfwayBit(p), risk, exit];
+  if (p.changeBand === 'unknown') return [fund, risk, act, second, exit];
+  if (p.changeBand === 'down') return [fund, risk, act, cadence, second, exit];
+  if (p.ageBand === 'veteran' && p.changeBand === 'flat') return [fund, act, second, cadence, risk, exit];
+  if (p.changeBand === 'surge' || (p.changeBand === 'up' && p.tier === 'high')) {
+    const steps = [fund, act, second, cadence, log, risk, exit];
+    if (size) steps.splice(1, 0, size);
+    return steps;
+  }
+  const steps = [fund, act, second, cadence, risk, log, exit];
+  if (size && p.tier === 'high') steps.splice(3, 0, size);
   return steps;
 }
 
-function peerPoints(n: number): { points: number; note: string } {
-  if (n <= 0) return { points: 6, note: 'no priced peer in the category' };
-  if (n === 1) return { points: 14, note: '1 priced peer, heavily shrunk' };
-  if (n === 2) return { points: 20, note: '2 priced peers' };
-  if (n === 3) return { points: 24, note: '3 priced peers' };
-  if (n < 8) return { points: 32, note: `${n} priced peers` };
-  return { points: 40, note: `${n} priced peers, full weight` };
+export interface FarmPlan {
+  steps: string[];
+  chain: string;
+  secondChain: string | null;
+  capital: number;
+  hold: number;
+  gas: number;
+}
+
+export function farmPlan(p: SnapshotProtocol, age: number | null, confidence: number, asOf: string): FarmPlan {
+  const farm = pickChain(p.chains);
+  const second = pickSecond(p.chains, farm.name);
+  const changeBand = changeBandOf(p.change_7d);
+  const ageBand = ageBandOf(age);
+  const tvlBand = tvlBandOf(p.tvl_usd);
+  const tier = tierOf(confidence);
+  const capital = capitalFor(tvlBand, tier, changeBand, farm.gas);
+  const hold = holdFor(ageBand, changeBand, tier);
+  const profile: FarmProfile = {
+    name: p.name,
+    category: p.category,
+    farm,
+    second,
+    sameWallet: second === null || walletFor(farm.name) === walletFor(second.name),
+    capital,
+    pull: pullFor(capital, changeBand),
+    hold,
+    weeks: Math.ceil(hold / 7),
+    tvl: p.tvl_usd,
+    tvlBand,
+    change: p.change_7d,
+    changeBand,
+    age,
+    ageBand,
+    tier,
+    confidence,
+    wallet: walletFor(farm.name),
+    asOf,
+    chainCount: p.chains.length,
+  };
+  const steps = compose(profile).map(step);
+  if (steps.length < 3 || steps.length > 12) throw new Error(`fallow: ${p.slug} has ${steps.length} farm steps`);
+  for (let i = 0; i < steps.length; i++) {
+    const n = steps[i]!.trim().length;
+    if (n < 20 || n > 600) throw new Error(`fallow: ${p.slug} farm step ${i + 1} is ${n} characters: ${steps[i]!.slice(0, 160)}`);
+  }
+  return { steps, chain: farm.name, secondChain: second === null ? null : second.name, capital, hold, gas: r6(farm.gas) };
+}
+
+export function farmSteps(p: SnapshotProtocol, age: number | null, confidence: number, asOf: string): string[] {
+  return farmPlan(p, age, confidence, asOf).steps;
+}
+
+
+function peerSignal(blend: PeerBlend): { points: number; note: string } {
+  const nCat = blend.categoryN;
+  const noun = nCat === 1 ? 'peer' : 'peers';
+  if (blend.source === 'category') {
+    return { points: blend.peerN >= 8 ? 34 : 26, note: `${blend.peerN} category peers carry the premium` };
+  }
+  if (blend.source === 'family') {
+    return { points: nCat <= 1 ? 10 : 16, note: `${nCat} priced ${noun} in the category; ${blend.peerN} ${blend.family} family peers set the premium` };
+  }
+  const thin = nCat === 0 ? 'no priced peer in the category or a broader family' : `${nCat} category ${noun} and a thin family`;
+  return { points: 6, note: `${thin}; the size curve stands alone` };
 }
 
 function dispersionPoints(raw: number[]): { points: number; note: string } {
@@ -890,13 +1242,28 @@ function dispersionPoints(raw: number[]): { points: number; note: string } {
   return { points: 6, note: 'wide peer band' };
 }
 
-function signalsFor(n: number, rawResiduals: number[], age: number | null, change: number | null, chainCount: number): Signal[] {
-  const peers = peerPoints(n);
-  const disp = dispersionPoints(rawResiduals);
+function dispersionSignal(source: PeerSource, raw: number[]): { points: number; note: string } {
+  if (source === 'global') return { points: 4, note: 'no peer band; the size curve stands alone' };
+  return dispersionPoints(raw);
+}
+
+function chainSignal(evidence: ChainEvidence[]): { points: number; note: string } {
+  if (evidence.length === 0) return { points: 0, note: 'no chain on the record' };
+  const best = evidence.reduce((m, e) => Math.max(m, e.support), 0);
+  const shown = (Math.round(best * 10) / 10).toFixed(1);
+  if (best >= 8) return { points: 8, note: `best chain support ${shown} priced-peer weight` };
+  if (best >= 3) return { points: 6, note: `best chain support ${shown} priced-peer weight` };
+  if (best >= 1) return { points: 4, note: `thin chain support ${shown}` };
+  return { points: 2, note: 'chain support under 1; the factor stays near 1' };
+}
+
+function signalsFor(blend: PeerBlend, age: number | null, change: number | null, evidence: ChainEvidence[]): Signal[] {
+  const peers = peerSignal(blend);
+  const disp = dispersionSignal(blend.source, blend.band);
   const season = age === null ? { points: 3, note: 'listing date missing' } : age < 30 ? { points: 5, note: `${age} days listed` } : age < 180 ? { points: 8, note: `${age} days listed` } : { points: 12, note: `${age} days listed` };
   const trend = change === null ? { points: 2, note: '7-day change missing' } : { points: 8, note: '7-day change reported' };
   const shock = change === null ? { points: 4, note: 'no week to judge' } : change > 250 || change < -80 ? { points: 0, note: '7-day change is a shock' } : Math.abs(change) > 40 ? { points: 4, note: '7-day change is large' } : { points: 8, note: '7-day change is inside a normal band' };
-  const chains = chainCount <= 0 ? { points: 0, note: 'no chain on the record' } : chainCount === 1 ? { points: 4, note: '1 chain' } : chainCount <= 5 ? { points: 6, note: `${chainCount} chains` } : { points: 8, note: `${chainCount} chains` };
+  const chains = chainSignal(evidence);
   return [
     { label: 'Peers', points: peers.points, note: peers.note },
     { label: 'Dispersion', points: disp.points, note: disp.note },
@@ -919,11 +1286,34 @@ function bookOf(slug: string, tvl: number, watch: Set<string>, floor: number): B
   return 'below-floor';
 }
 
-function rationaleOf(p: SnapshotProtocol, fitPeers: number, parts: Parts, peerN: number, residual: number, quality: number, age: number | null, trendMedian: number | null, trendScope: 'category' | 'snapshot' | 'none', bucket: string, implied: number, confidence: number, label: string, book: Book): string {
+function pullLabel(pull: number): string {
+  return (Math.round(pull * 1000) / 1000).toFixed(3).replace(/0+$/, '').replace(/\.$/, '');
+}
+
+function peerSentence(category: string, blend: PeerBlend, premium: number): string {
+  const pull = pullLabel(blend.pull);
+  if (blend.source === 'category') {
+    return `${category} has ${blend.categoryN} priced peers (median residual ${fx(blend.categoryResidual)}). Pull ${pull} on that residual, with the rest on the ${blend.family} family residual ${fx(blend.broaderResidual)}, gives premium ${fx(premium)}. Peer source: category, ${blend.peerN} peers.`;
+  }
+  if (blend.source === 'family') {
+    const noun = blend.categoryN === 1 ? 'priced peer' : 'priced peers';
+    return `${category} has ${blend.categoryN} ${noun}, too few to set a premium. The ${blend.family} family has ${blend.familyN} priced peers (residual ${fx(blend.broaderResidual)}). Category pull is ${pull}, so premium ${fx(premium)} follows the family, not that thin category print. Peer source: family, ${blend.peerN} peers.`;
+  }
+  const noun = blend.categoryN === 1 ? 'priced peer' : 'priced peers';
+  return `${category} has ${blend.categoryN} ${noun} and the family is not a broader set. Premium ${fx(premium)} stays on the global size curve. Peer source: global, ${blend.peerN} peers.`;
+}
+
+function chainSentence(factor: number, evidence: ChainEvidence[]): string {
+  if (evidence.length === 0) return `Chain factor ${fx(factor)} because no chain is on the record.`;
+  const ranked = [...evidence].sort((a, b) => Math.abs(Math.log(b.factor)) - Math.abs(Math.log(a.factor)) || byCodeUnit(a.chain, b.chain));
+  const shown = ranked.slice(0, 4);
+  const bits = shown.map((e) => `${e.chain} ${fx(e.factor)} (support ${e.support.toFixed(1)} from ${e.peers} priced peers, residual ${fx(e.residual)})`);
+  const more = evidence.length > shown.length ? ` ${evidence.length - shown.length} other chains sit in the same geometric mean.` : '';
+  return `Chain factor ${fx(factor)} is the geometric mean of this protocol's chains. Each chain counts equally, because the snapshot has no per-chain TVL. ${bits.join('; ')}.${more}`;
+}
+
+function rationaleOf(p: SnapshotProtocol, fitPeers: number, parts: Parts, blend: PeerBlend, age: number | null, trendMedian: number | null, trendScope: 'category' | 'snapshot' | 'none', evidence: ChainEvidence[], implied: number, confidence: number, label: string, book: Book): string {
   const cat = p.category ?? 'Uncategorized';
-  const peerBit = peerN === 0
-    ? `${cat} has no priced peer, so the premium stays 1x and the size curve stands alone.`
-    : `${cat} has ${peerN} priced peer${peerN === 1 ? '' : 's'} (median residual ${fx(residual)}). Category quality ${peerN >= 8 ? '8/8' : `${peerN}/8`} puts weight ${fx(quality).replace(/x$/, '')} on that residual and yields a premium of ${fx(parts.category_premium)}.`;
   const ageBit = age === null ? `Listing date unreported, so seasoning is ${fx(parts.seasoning)}.` : `Seasoning ${fx(parts.seasoning)} for ${age} days listed.`;
   let trendBit: string;
   if (p.change_7d === null) trendBit = `The 7-day TVL change is unreported, so momentum is ${fx(parts.momentum)}.`;
@@ -936,10 +1326,10 @@ function rationaleOf(p: SnapshotProtocol, fitPeers: number, parts: Parts, peerN:
   return [
     `${p.name} records no token.`,
     `The size curve is ${fx(parts.size_multiple)} at ${fmtUsd(p.tvl_usd)} of TVL, from a Theil-Sen fit on ${fitPeers} listed peers (CEX left out; multiples kept between 0.02x and 25x).`,
-    peerBit,
+    peerSentence(cat, blend, parts.category_premium),
     ageBit,
     trendBit,
-    `Chain factor ${fx(parts.chain)} for the ${bucket} chain-count bucket (${p.chains.length} on the record).`,
+    chainSentence(parts.chain, evidence),
     `Implied value ${fmtUsd(implied)}. Confidence ${confidence}/100, ${label}.`,
     bookBit,
   ].join(' ');
@@ -948,7 +1338,7 @@ function rationaleOf(p: SnapshotProtocol, fitPeers: number, parts: Parts, peerN:
 interface Scored extends Omit<BoardRow, 'rank'> {}
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
-export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; chain_buckets: ChainBucket[]; comps: CompRow[] } {
+export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; chain_factors: ChainEvidence[]; comps: CompRow[] } {
   const listed = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0 && p.tvl_usd > 0);
   const cexExcluded = listed.filter((p) => p.category === 'CEX');
   const nonCex = listed.filter((p) => p.category !== 'CEX');
@@ -976,21 +1366,41 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; ch
     else changeByCategory.set(key, [p.change_7d]);
   }
 
-  const bucketOrder = ['1', '2', '3-5', '6+'];
-  const bucketResiduals = new Map<string, number[]>(bucketOrder.map((b) => [b, []]));
+  const byFamily = new Map<string, SnapshotProtocol[]>();
   for (const p of comps) {
-    bucketResiduals.get(bucketOf(p.chains.length))!.push((p.mcap_usd! / p.tvl_usd) / curve.at(p.tvl_usd));
+    const key = familyOf(p.category);
+    const list = byFamily.get(key);
+    if (list) list.push(p);
+    else byFamily.set(key, [p]);
   }
-  const chainTable = new Map<string, number>();
-  const chainBuckets: ChainBucket[] = bucketOrder.map((bucket) => {
-    const residuals = bucketResiduals.get(bucket)!;
-    const n = residuals.length;
-    const residual = n > 0 ? median(residuals) : 1;
-    const shrink = n >= 12 ? 0.15 : n >= 8 ? 0.08 : 0;
-    const factor = r6(shrink === 0 ? 1 : clamp(1 + shrink * (residual - 1), 0.94, 1.06));
-    chainTable.set(bucket, factor);
-    return { bucket, n, residual: n > 0 ? r6(residual) : 1, factor };
-  });
+  const residualOf = (p: SnapshotProtocol): number => (p.mcap_usd! / p.tvl_usd) / curve.at(p.tvl_usd);
+  const globalRaw = comps.map(residualOf);
+  const globalResidual = median(globalRaw.map((r) => clamp(r, RESIDUAL_MIN, RESIDUAL_MAX)));
+  const { byName: chainByName, table: chainFactors } = buildChainTable(comps, curve);
+  const blendByCategory = new Map<string, PeerBlend>();
+  const blendFor = (category: string | null): PeerBlend => {
+    const key = category ?? '';
+    const hit = blendByCategory.get(key);
+    if (hit) return hit;
+    const family = familyOf(category);
+    const catPeers = byCategory.get(key) ?? [];
+    const famPeers = byFamily.get(family) ?? [];
+    const catRaw = catPeers.map(residualOf);
+    const famRaw = famPeers.map(residualOf);
+    const blend = peerBlend(
+      family,
+      catPeers.length,
+      catRaw.length > 0 ? median(catRaw.map((r) => clamp(r, RESIDUAL_MIN, RESIDUAL_MAX))) : 1,
+      catRaw,
+      famPeers.length,
+      famRaw.length > 0 ? median(famRaw.map((r) => clamp(r, RESIDUAL_MIN, RESIDUAL_MAX))) : globalResidual,
+      famRaw,
+      comps.length,
+      globalResidual,
+    );
+    blendByCategory.set(key, blend);
+    return blend;
+  };
 
   const watch = new Set(snapshot.watchlist);
   const index = new Map(snapshot.protocols.map((p) => [p.slug, p]));
@@ -1007,16 +1417,9 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; ch
   for (const p of early) chosen.push(p);
 
   const scored: Scored[] = chosen.map((p) => {
-    const key = p.category ?? '';
-    const peers = byCategory.get(key) ?? [];
-    const rawResiduals = peers.map((peer) => (peer.mcap_usd! / peer.tvl_usd) / curve.at(peer.tvl_usd));
-    const clamped = rawResiduals.map((r) => clamp(r, RESIDUAL_MIN, RESIDUAL_MAX));
-    const peerN = peers.length;
-    const residual = peerN > 0 ? median(clamped) : 1;
-    const quality = peerN === 0 ? 0 : Math.min(peerN, 8) / 8;
-    const premium = peerN === 0 ? 1 : clamp(1 + (residual - 1) * quality, PREMIUM_MIN, PREMIUM_MAX);
+    const blend = blendFor(p.category);
     const age = ageDays(snapshot.as_of, p.listed_at);
-    const catChanges = changeByCategory.get(key) ?? [];
+    const catChanges = changeByCategory.get(p.category ?? '') ?? [];
     let trendMedian: number | null;
     let trendScope: 'category' | 'snapshot' | 'none';
     if (catChanges.length >= 3) {
@@ -1029,20 +1432,23 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; ch
       trendMedian = null;
       trendScope = 'none';
     }
-    const bucket = bucketOf(p.chains.length);
+    const { factor: chainFactor, evidence } = chainFactorFor(p.chains, chainByName);
     const parts: Parts = {
       size_multiple: r6(clamp(curve.at(p.tvl_usd), SIZE_MIN, SIZE_MAX)),
-      category_premium: r6(premium),
+      category_premium: r6(blend.premium),
       seasoning: r6(seasoningOf(age)),
       momentum: r6(momentumOf(p.change_7d, trendMedian)),
-      chain: chainTable.get(bucket) ?? 1,
+      chain: chainFactor,
     };
     const implied = impliedFromParts(p.tvl_usd, parts);
-    const signals = signalsFor(peerN, rawResiduals, age, p.change_7d, p.chains.length);
-    const confidence = clamp(signals.reduce((sum, s) => sum + s.points, 0), 0, 100);
+    const signals = signalsFor(blend, age, p.change_7d, evidence);
+    let confidence = signals.reduce((sum, s) => sum + s.points, 0);
+    if (blend.categoryN <= 1) confidence = Math.min(confidence, 58);
+    else if (blend.categoryN === 2) confidence = Math.min(confidence, 66);
+    confidence = clamp(confidence, 0, 100);
     const label = labelOf(confidence);
     const book = bookOf(p.slug, p.tvl_usd, watch, snapshot.floor_usd);
-    const picked = pickChain(p.chains);
+    const plan = farmPlan(p, age, confidence, snapshot.as_of);
     return {
       slug: p.slug,
       name: p.name,
@@ -1057,20 +1463,28 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; ch
       implied_value_usd: implied,
       confidence,
       confidence_label: label,
-      category_quality: r6(quality),
+      category_quality: r6(blend.pull),
       parts,
-      peer_n: peerN,
-      peer_residual: r6(residual),
+      peer_source: blend.source,
+      peer_n: blend.peerN,
+      peer_family: blend.family,
+      category_peer_n: blend.categoryN,
+      family_peer_n: blend.familyN,
+      category_pull: r6(blend.pull),
+      category_residual: r6(blend.categoryResidual),
+      broader_residual: r6(blend.broaderResidual),
+      peer_residual: r6(blend.blended),
       trend_median: trendMedian === null ? null : r6(trendMedian),
       trend_scope: trendScope,
-      chain_bucket: bucket,
-      farm_chain: picked.name,
-      farm_capital_usd: capitalFor(p.tvl_usd, confidence, p.change_7d, picked.gas),
-      farm_hold_days: holdFor(age, p.change_7d),
-      farm_gas_usd: r6(picked.gas),
-      rationale: rationaleOf(p, comps.length, parts, peerN, residual, quality, age, trendMedian, trendScope, bucket, implied, confidence, label, book),
+      chain_evidence: evidence,
+      farm_chain: plan.chain,
+      farm_second_chain: plan.secondChain,
+      farm_capital_usd: plan.capital,
+      farm_hold_days: plan.hold,
+      farm_gas_usd: plan.gas,
+      rationale: rationaleOf(p, comps.length, parts, blend, age, trendMedian, trendScope, evidence, implied, confidence, label, book),
       signals,
-      farm_steps: farmSteps(p, age, confidence, snapshot.as_of),
+      farm_steps: plan.steps,
     };
   });
 
@@ -1098,12 +1512,13 @@ export function buildBoard(snapshot: Snapshot): { rows: BoardRow[]; fit: Fit; ch
     multiple_high: MULTIPLE_HIGH,
     global_median_multiple: r6(median(comps.map((p) => p.mcap_usd! / p.tvl_usd))),
   };
-  return { rows, fit, chain_buckets: chainBuckets, comps: compRows };
+  auditBoard(rows);
+  return { rows, fit, chain_factors: chainFactors, comps: compRows };
 }
 
 /** The board, the comp set, and the counts the page header needs. */
 export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: RadarData } {
-  const { rows, fit, chain_buckets, comps } = buildBoard(snapshot);
+  const { rows, fit, chain_factors, comps } = buildBoard(snapshot);
   const preToken = snapshot.protocols.filter(isPreToken);
   const listedWithMcap = snapshot.protocols.filter((p) => p.mcap_usd !== null && p.mcap_usd > 0).length;
   const counts: Counts = {
@@ -1128,11 +1543,59 @@ export function buildRadar(snapshot: Snapshot): { board: BoardRow[]; radar: Rada
     floor_usd: snapshot.floor_usd,
     counts,
     fit,
-    chain_buckets,
+    chain_factors,
     rows,
     comps,
   };
   return { board: rows, radar };
+}
+
+function stepSkeleton(steps: string[], row: { name: string; category: string | null; chains: string[] }): string {
+  let s = steps.join('\n');
+  const literals = [row.name, row.category ?? '', ...row.chains].filter((t) => t.length >= 2);
+  literals.sort((a, b) => b.length - a.length || (a < b ? -1 : a > b ? 1 : 0));
+  for (const lit of literals) {
+    const esc = lit.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    s = s.replace(new RegExp(`(?<![A-Za-z0-9])${esc}(?![A-Za-z0-9])`, 'g'), '~');
+  }
+  s = s.replace(/\$\d[\d,]*(?:\.\d+)?/g, '~');
+  s = s.replace(/\d+(?:\.\d+)?/g, '~');
+  s = s.replace(/~(?:[\s,.-]*~)+/g, '~');
+  return s.replace(/\s+/g, ' ').trim();
+}
+
+/**
+ * Fails the build when a farm step is outside the gate's 20–600 characters, or when two
+ * protocols from different categories share a step skeleton (names, chain names, and
+ * numbers stripped). Also fails when a category of at most one priced peer outranks a
+ * well-covered category only because of that thin residual.
+ */
+export function auditBoard(rows: BoardRow[]): void {
+  const bySkeleton = new Map<string, BoardRow>();
+  for (const row of rows) {
+    if (row.farm_steps.length < 3 || row.farm_steps.length > 12) throw new Error(`fallow: ${row.slug} has ${row.farm_steps.length} farm steps`);
+    for (let i = 0; i < row.farm_steps.length; i++) {
+      const n = row.farm_steps[i]!.trim().length;
+      if (n < 20 || n > 600) throw new Error(`fallow: ${row.slug} farm step ${i + 1} is ${n} characters`);
+    }
+    const skeleton = stepSkeleton(row.farm_steps, row);
+    const prev = bySkeleton.get(skeleton);
+    if (prev && prev.category !== row.category) {
+      throw new Error(`fallow: farm skeleton collision between ${prev.slug} (${prev.category ?? 'none'}) and ${row.slug} (${row.category ?? 'none'})`);
+    }
+    if (!prev) bySkeleton.set(skeleton, row);
+  }
+  const covered = rows.filter((r) => r.peer_source === 'category' && r.category_peer_n >= 5);
+  for (const thin of rows) {
+    if (thin.category_peer_n > 1) continue;
+    const altParts: Parts = { ...thin.parts, category_premium: r6(clamp(thin.broader_residual, PREMIUM_MIN, PREMIUM_MAX)) };
+    const alt = impliedFromParts(thin.tvl_usd, altParts);
+    for (const good of covered) {
+      if (thin.implied_value_usd > good.implied_value_usd && alt <= good.implied_value_usd) {
+        throw new Error(`fallow: ${thin.slug} outranks ${good.slug} only through a category of ${thin.category_peer_n} priced peer${thin.category_peer_n === 1 ? '' : 's'}`);
+      }
+    }
+  }
 }
 
 /** A compact data.js: the dashboard's whole dataset as one script. No fetch. */
